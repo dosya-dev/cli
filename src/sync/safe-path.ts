@@ -16,8 +16,9 @@
  * path.resolve would otherwise treat the backslash as an ordinary filename
  * character and miss it.
  */
-import { lstatSync, realpathSync } from "fs";
-import { dirname, resolve, sep } from "path";
+import { lstatSync, realpathSync, openSync, writeSync, closeSync, rmSync } from "fs";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "path";
+import { randomBytes } from "crypto";
 
 /**
  * A root-relative path is safe only if every segment is an ordinary name:
@@ -35,14 +36,74 @@ export function isSafeRelPath(relPath: string): boolean {
     return true;
 }
 
+/** Windows device names. They are reserved with any extension too ("CON.txt"). */
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])$/i;
+
+/**
+ * Why one remote-supplied name segment must not be written on Windows, or
+ * null when it is an ordinary name.
+ *
+ * NTFS and the Win32 path layer give one directory several spellings, so a
+ * name the exclude list has never heard of can still open an excluded folder
+ * (the CVE-2019-1352 shape): `GIT~1` is the 8.3 short name of `.git`,
+ * `.git::$INDEX_ALLOCATION` names its directory stream, and `.git.` or `.git `
+ * lose the trailing dot or space on the way to disk. A download-new into a new
+ * file under any of them passed the existence check and landed in
+ * `.git\hooks`. Device names (`CON`, `NUL.txt`, ...) open a device instead of a
+ * file. None of these can be a legitimate synced file on Windows, so refuse
+ * them all rather than try to guess what each one aliases.
+ */
+export function unsafeWindowsSegment(seg: string): string | null {
+    if (seg.includes(":")) return "contains ':' (an NTFS stream name)";
+    if (/[. ]$/.test(seg)) return "ends with a dot or space, which Windows drops";
+    if (/~\d/.test(seg)) return "has the shape of a Windows 8.3 short name";
+    const stem = seg.split(".")[0].replace(/ +$/, "");
+    if (WINDOWS_DEVICE_NAME.test(stem)) return "is a reserved Windows device name";
+    return null;
+}
+
+/**
+ * isSafeRelPath plus the host's own aliasing rules, for paths about to be
+ * written, moved, or deleted locally.
+ *
+ * The Windows rules apply on win32 only. On POSIX a ':' or a trailing dot is an
+ * ordinary character, the name cannot alias anything, and people do sync files
+ * like "10:30 standup.txt" from macOS and Linux; refusing them there would
+ * break those syncs to protect a filesystem that is not in play. The remote
+ * snapshot keeps such files (buildRemotePaths only applies isSafeRelPath), so a
+ * Windows client fails the individual action and carries the record forward
+ * instead of mistaking the file for a remote delete.
+ */
+export function isSafeLocalRelPath(relPath: string, platform: NodeJS.Platform = process.platform): boolean {
+    if (!isSafeRelPath(relPath)) return false;
+    if (platform !== "win32") return true;
+    return relPath.split(/[\\/]/).every(seg => unsafeWindowsSegment(seg) === null);
+}
+
+/**
+ * A short reason a local sink refused `relPath`, for failure messages. Says
+ * which segment is a Windows alias when that is the cause, so a user who sees
+ * a refused `CON.txt` is not told it "escapes the sync root".
+ */
+export function unsafeLocalPathReason(relPath: string, platform: NodeJS.Platform = process.platform): string {
+    if (platform === "win32" && isSafeRelPath(relPath)) {
+        for (const seg of relPath.split(/[\\/]/)) {
+            const why = unsafeWindowsSegment(seg);
+            if (why) return `${JSON.stringify(seg)} ${why}`;
+        }
+    }
+    return "path escapes the target folder";
+}
+
 /**
  * Resolve `relPath` against `root`, returning the absolute path only if it
  * stays inside `root`; otherwise null. The prefix comparison appends the
  * separator so a sibling dir sharing the root's name (".../syncroot-evil") is
- * not mistaken for a child of ".../syncroot".
+ * not mistaken for a child of ".../syncroot". Segments that alias something
+ * else on this host (see isSafeLocalRelPath) are refused as well.
  */
-export function resolveWithinRoot(root: string, relPath: string): string | null {
-    if (!isSafeRelPath(relPath)) return null;
+export function resolveWithinRoot(root: string, relPath: string, platform: NodeJS.Platform = process.platform): string | null {
+    if (!isSafeLocalRelPath(relPath, platform)) return null;
     const rootResolved = resolve(root);
     const full = resolve(rootResolved, relPath);
     if (full !== rootResolved && !full.startsWith(rootResolved + sep)) return null;
@@ -70,8 +131,8 @@ export function resolveWithinRoot(root: string, relPath: string): string | null 
  * The sync model has no legitimate symlinks (the scanner skips them), so
  * refusing to write through any symlinked component never blocks a real sync.
  */
-export function resolveRealWithinRoot(root: string, relPath: string): string | null {
-    const full = resolveWithinRoot(root, relPath);
+export function resolveRealWithinRoot(root: string, relPath: string, platform: NodeJS.Platform = process.platform): string | null {
+    const full = resolveWithinRoot(root, relPath, platform);
     if (full === null) return null;
 
     let rootReal: string;
@@ -113,5 +174,111 @@ export function resolveRealWithinRoot(root: string, relPath: string): string | n
         const parent = dirname(probe);
         if (parent === probe) return null; // reached the filesystem root without an existing ancestor
         probe = parent;
+    }
+}
+
+/** realpath that reports the on-disk spelling (case, 8.3 names expanded on Windows). */
+const realpathNative: (p: string) => string = realpathSync.native ?? realpathSync;
+
+/**
+ * The root-relative path (with "/" separators) that `relPath` really lands
+ * on, read from disk rather than from the string: the deepest existing
+ * ancestor is resolved with the native realpath, which returns the name the
+ * filesystem stored. `.GIT`, `GIT~1`, a decomposed or compatibility-folded
+ * spelling of `.git` all come back as `.git`. Components below that ancestor
+ * do not exist yet and are appended as given. Null when the root cannot be
+ * resolved or the result is outside it; callers fail closed on null.
+ */
+export function realRelPath(root: string, relPath: string): string | null {
+    let rootReal: string;
+    try {
+        rootReal = realpathNative(root);
+    } catch {
+        return null;
+    }
+    const tail: string[] = [];
+    let probe = resolve(root, relPath);
+    for (;;) {
+        let real: string | null = null;
+        try {
+            real = realpathNative(probe);
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+        }
+        if (real !== null) {
+            const rel = relative(rootReal, real);
+            if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+            const head = rel === "" ? [] : rel.split(sep);
+            return [...head, ...tail.reverse()].join("/");
+        }
+        const parent = dirname(probe);
+        if (parent === probe) return null;
+        tail.push(basename(probe));
+        probe = parent;
+    }
+}
+
+/**
+ * True when `relPath`, resolved against what is on disk, falls under an
+ * excluded or protected path (see realRelPath). This is the check that does
+ * not depend on predicting every alias a filesystem accepts: whatever spelling
+ * the remote used, the existing directory it would write into has one real
+ * name, and that name is matched against the excludes. Fails closed (true)
+ * when the real path cannot be worked out.
+ */
+export function landsInExcluded(root: string, relPath: string, isExcluded: (relPath: string) => boolean): boolean {
+    const real = realRelPath(root, relPath);
+    if (real === null) return true;
+    return real !== "" && isExcluded(real);
+}
+
+/**
+ * Create a fresh temp file next to `finalPath` for a download to stream into,
+ * returning its fd and path. The file is opened with "wx" (O_CREAT|O_EXCL), so
+ * an existing file or symlink at the temp name is never truncated or written
+ * through; on a collision a random infix is tried instead. The name always
+ * ends in `.dosya-partial`, which the sync scanner ignores.
+ */
+export function openExclusiveTemp(finalPath: string): { fd: number; path: string } {
+    const candidates = [`${finalPath}.dosya-partial`];
+    for (let i = 0; i < 8; i++) candidates.push(`${finalPath}.${randomBytes(6).toString("hex")}.dosya-partial`);
+    let lastErr: unknown;
+    for (const path of candidates) {
+        try {
+            return { fd: openSync(path, "wx", 0o600), path };
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+            lastErr = err;
+        }
+    }
+    throw lastErr;
+}
+
+/**
+ * Stream a fetch response into a fresh exclusive temp file next to
+ * `finalPath` (see openExclusiveTemp) and return the temp path for the caller
+ * to rename into place. On failure the temp file is removed before the error
+ * is rethrown.
+ */
+export async function downloadToExclusiveTemp(res: Response, finalPath: string): Promise<string> {
+    const { fd, path } = openExclusiveTemp(finalPath);
+    try {
+        if (res.body) {
+            const reader = res.body.getReader();
+            let offset = 0;
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                writeSync(fd, value, 0, value.byteLength, offset);
+                offset += value.byteLength;
+            }
+        }
+        closeSync(fd);
+        return path;
+    } catch (err) {
+        try { closeSync(fd); } catch { /* already closed */ }
+        try { rmSync(path, { force: true }); } catch { /* best effort */ }
+        throw err;
     }
 }

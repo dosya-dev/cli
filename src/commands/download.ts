@@ -7,7 +7,7 @@ import { ProgressBar } from "../progress";
 import { getLongTimeout, onInterrupt } from "../runtime";
 import { Resolver } from "../resolver";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
-import { resolveRealWithinRoot } from "../sync/safe-path";
+import { resolveRealWithinRoot, unsafeLocalPathReason, openExclusiveTemp, downloadToExclusiveTemp } from "../sync/safe-path";
 import { printJson, fatal, fatalError, log, debug, EXIT } from "../output";
 
 const HELP = `Download a file from dosya.dev.
@@ -46,6 +46,7 @@ interface FileMetadataResponse {
         name: string;
         size_bytes: number;
         mime_type: string;
+        current_version?: number | null;
     };
 }
 
@@ -63,6 +64,16 @@ interface DownloadState {
     outputPath: string;
     connections: number;
     segments: SegmentState[];
+    /**
+     * Normalized origin ETag the segments were fetched against. A resume is
+     * only safe when the object still has this ETag: matching on file id and
+     * size alone let a same-size new version fill the missing ranges, and the
+     * result mixed both versions. Sidecars written before this field existed
+     * have none and are never resumed.
+     */
+    etag?: string | null;
+    /** File version the segments came from, when the API reports one. */
+    version?: number | null;
 }
 
 const DEFAULT_CONNECTIONS = 8;
@@ -78,6 +89,57 @@ const STATE_FLUSH_INTERVAL = 2000; // persist resume state at most every 2s
  */
 export class UrlExpiredError extends Error {
     constructor() { super("Presigned URL expired"); this.name = "UrlExpiredError"; }
+}
+
+/**
+ * The object behind the file changed while (or between runs of) a ranged
+ * download: a range came back with an ETag other than the one the download
+ * started against. Never retried - retrying fetches more bytes of the wrong
+ * version.
+ */
+export class ContentChangedError extends Error {
+    constructor(expected: string, actual: string) {
+        super(`File changed on the server during download (ETag ${expected} became ${actual}).`);
+        this.name = "ContentChangedError";
+    }
+}
+
+/**
+ * Holds the ETag every range must carry. Starts from the probe's ETag; if the
+ * probe had none, the first range ETag seen becomes the expectation so ranges
+ * still have to agree with each other.
+ */
+export class EtagGuard {
+    constructor(public expected: string | null) {}
+
+    check(raw: string | null): void {
+        const actual = normalizeEtag(raw);
+        if (!actual) return;
+        if (!this.expected) { this.expected = actual; return; }
+        if (actual !== this.expected) throw new ContentChangedError(this.expected, actual);
+    }
+}
+
+/**
+ * Why a saved resume state must not be reused, or null when it is safe.
+ *
+ * Resuming is only sound when we can prove the remaining ranges come from the
+ * same object the finished ranges came from. Without a recorded ETag, or
+ * without a current one to compare it against, that cannot be proven, so the
+ * download restarts instead.
+ */
+export function staleResumeReason(
+    state: Pick<DownloadState, "etag" | "version">,
+    currentEtag: string | null,
+    currentVersion: number | null | undefined,
+): string | null {
+    if (!state.etag) return "the saved download state has no recorded ETag";
+    if (!currentEtag) return "the server gave no ETag to compare against";
+    if (state.etag !== currentEtag) return "the file changed on the server since the last attempt";
+    if (state.version != null && currentVersion != null && state.version !== currentVersion) {
+        return "the file has a new version since the last attempt";
+    }
+    return null;
 }
 
 function sidecarPath(outputPath: string): string {
@@ -151,6 +213,7 @@ async function downloadSegment(
     bar: ProgressBar | null,
     state: DownloadState | null,
     outputPath: string,
+    etagGuard: EtagGuard,
     cancelSignal?: AbortSignal,
 ): Promise<void> {
     let attempts = 0;
@@ -183,6 +246,16 @@ async function downloadSegment(
             if (res.status !== 206) {
                 await res.body?.cancel().catch(() => {});
                 throw new Error(`HTTP ${res.status}`);
+            }
+
+            // Every range must come from the object the download started
+            // against. A new version uploaded mid-download (or between runs)
+            // would otherwise be stitched into the same file.
+            try {
+                etagGuard.check(res.headers.get("etag"));
+            } catch (err) {
+                await res.body?.cancel().catch(() => {});
+                throw err;
             }
 
             if (!res.body) throw new Error("No response body");
@@ -218,7 +291,7 @@ async function downloadSegment(
             return;
         } catch (err) {
             if (cancelSignal?.aborted) return;
-            if (err instanceof UrlExpiredError) throw err;
+            if (err instanceof UrlExpiredError || err instanceof ContentChangedError) throw err;
             attempts++;
             if (attempts > RETRY_DELAYS.length) throw err;
             debug(`Seg ${seg.index}: retry ${attempts}/${RETRY_DELAYS.length} after: ${(err as Error).message}`);
@@ -300,9 +373,10 @@ async function downloadSingle(
     if (!res.body) throw new Error("No response body");
 
     const reader = res.body.getReader();
-    // Download to a temp path so an aborted transfer never clobbers a good file
-    const tmpPath = `${outputPath}.dosya-partial`;
-    const fd = openSync(tmpPath, "w");
+    // Download to a temp path so an aborted transfer never clobbers a good file.
+    // Opened exclusively: a file or symlink already sitting at the temp name is
+    // never truncated or written through.
+    const { fd, path: tmpPath } = openExclusiveTemp(outputPath);
     let offset = 0;
 
     const releaseCleanup = onInterrupt(() => {
@@ -392,8 +466,15 @@ export async function probeRangeSupport(
     }
 }
 
-/** Must match MULTIPART PART_SIZE in apps/api/src/pages/api/upload/init.ts. */
-const MULTIPART_PART_SIZE = 10 * 1024 * 1024;
+/**
+ * The part size the API picks for a file of `size` bytes. Must match planParts
+ * in apps/api/src/lib/upload/part-size.ts: 10 MiB, growing in whole MiB past
+ * ~97.7 GiB so a file never needs more than R2's 10,000 parts.
+ */
+function multipartPartSize(size: number): number {
+    const MiB = 1024 * 1024;
+    return Math.max(10 * MiB, Math.ceil(Math.ceil(size / 10_000) / MiB) * MiB);
+}
 
 /** Strip the quotes and weak-validator prefix R2/S3 put around ETags. */
 function normalizeEtag(raw: string | null): string | null {
@@ -435,10 +516,10 @@ async function compositeEtag(path: string, partSize: number, partCount: number):
  * composite for multipart ones; anything else is skipped rather than guessed at,
  * so this never produces a false alarm.
  */
-async function verifyIntegrity(outputPath: string, size: number, etag: string | null): Promise<void> {
+async function verifyIntegrity(outputPath: string, size: number, etag: string | null): Promise<boolean> {
     if (!etag) {
         debug("No ETag from origin - skipping content verification");
-        return;
+        return false;
     }
 
     if (/^[0-9a-f]{32}$/.test(etag)) {
@@ -447,26 +528,28 @@ async function verifyIntegrity(outputPath: string, size: number, etag: string | 
             fatal(`Integrity check failed: content MD5 ${actual} does not match origin ETag ${etag}.`);
         }
         debug(`Content verified against ETag (md5 ${actual})`);
-        return;
+        return true;
     }
 
     const composite = /^([0-9a-f]{32})-(\d+)$/.exec(etag);
     if (composite) {
         const partCount = Number(composite[2]);
         // Only verify when the object's layout matches what this API produces
-        if (Math.ceil(size / MULTIPART_PART_SIZE) !== partCount) {
+        const partSize = multipartPartSize(size);
+        if (Math.ceil(size / partSize) !== partCount) {
             debug(`Composite ETag with an unknown part layout (${partCount} parts) - skipping verification`);
-            return;
+            return false;
         }
-        const actual = await compositeEtag(outputPath, MULTIPART_PART_SIZE, partCount);
+        const actual = await compositeEtag(outputPath, partSize, partCount);
         if (actual !== etag) {
             fatal(`Integrity check failed: computed ETag ${actual} does not match origin ETag ${etag}.`);
         }
         debug(`Content verified against composite ETag (${actual})`);
-        return;
+        return true;
     }
 
     debug(`Unrecognized ETag format (${etag}) - skipping content verification`);
+    return false;
 }
 
 /**
@@ -591,8 +674,8 @@ async function downloadZip(
     }
 
     // Write to a temp path so an aborted transfer never clobbers a good file.
-    const tmp = `${outputPath}.dosya-partial`;
-    const fd = openSync(tmp, "w");
+    // Exclusive, as in downloadSingle.
+    const { fd, path: tmp } = openExclusiveTemp(outputPath);
     const release = onInterrupt(() => {
         try { closeSync(fd); } catch {}
         try { unlinkSync(tmp); } catch {}
@@ -671,7 +754,7 @@ async function downloadRecursive(
                 // download became exploitable in the first place. See
                 // sync/safe-path.ts.
                 const full = resolveRealWithinRoot(outDir, f.relPath);
-                if (!full) throw new Error("refusing unsafe path from server");
+                if (!full) throw new Error(`refusing unsafe path from server: ${unsafeLocalPathReason(f.relPath)}`);
                 // Never clobber a local file without --force, same as single-file
                 // and --zip downloads. Anyone who can add a file to the workspace
                 // picks its name, so a remote `.env` would otherwise silently
@@ -680,10 +763,9 @@ async function downloadRecursive(
                 if (!isForce && existsSync(full)) throw new Error(exists);
                 mkdirSync(dirname(full), { recursive: true });
                 const res = await fetch(u.url, { signal: AbortSignal.timeout(getLongTimeout(600_000)) });
-                // Check res.ok only - touching res.body before Bun.write(res) hangs it.
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const tmp = `${full}.dosya-partial`;
-                await Bun.write(tmp, res);
+                // A fresh exclusive temp file, never one that is already there.
+                const tmp = await downloadToExclusiveTemp(res, full);
                 // Re-check: the file may have appeared during the fetch.
                 if (!isForce && existsSync(full)) {
                     unlinkSync(tmp);
@@ -768,7 +850,7 @@ export async function download(args: string[], flags: Record<string, string>): P
         // --output FILE is the user's own path and is used verbatim.
         const intoDir = (dir: string): string => {
             const full = resolveRealWithinRoot(dir, meta.name);
-            if (!full) fatal(`Server returned an unsafe file name: ${JSON.stringify(meta.name)}`, EXIT.ERROR);
+            if (!full) fatal(`Server returned an unsafe file name: ${JSON.stringify(meta.name)} (${unsafeLocalPathReason(meta.name)})`, EXIT.ERROR);
             return full!;
         };
         if (outFlag) {
@@ -832,20 +914,34 @@ export async function download(args: string[], flags: Record<string, string>): P
             return;
         }
 
-        // Parallel download path
-        // Check Range support with a tiny probe if not resuming
-        if (!resuming) {
-            const probe = await probeRangeSupport(presignedUrl, refreshUrl);
-            presignedUrl = probe.url;
-            originEtag = probe.etag;
+        // Parallel download path. Probe Range support - and the object's
+        // current ETag - on every run, resumed or not: a resume has to prove
+        // the object is still the one the finished ranges came from.
+        const probe = await probeRangeSupport(presignedUrl, refreshUrl);
+        presignedUrl = probe.url;
+        originEtag = probe.etag;
 
-            if (!probe.supported) {
-                debug("Server does not support Range requests, falling back to single connection");
-                // The probe consumed part of the object; start from a fresh URL
-                const etag = await downloadSingleWithRefresh(await refreshUrl(), outputPath, makeBar, refreshUrl);
-                await finishDownload(outputPath, meta, isJson, 1, etag, verify);
-                return;
+        if (resuming && state) {
+            const stale = probe.supported
+                ? staleResumeReason(state, originEtag, meta.current_version)
+                : "the server no longer supports ranged downloads";
+            if (stale) {
+                // The partial file and sidecar are ours (they matched this file
+                // id and size), so restarting over them needs no prompt.
+                if (!isJson) log(`Restarting download: ${stale}.`);
+                debug(`Discarding resume state: ${stale}`);
+                removeState(outputPath);
+                state = null;
+                resuming = false;
             }
+        }
+
+        if (!probe.supported) {
+            debug("Server does not support Range requests, falling back to single connection");
+            // The probe consumed part of the object; start from a fresh URL
+            const etag = await downloadSingleWithRefresh(await refreshUrl(), outputPath, makeBar, refreshUrl);
+            await finishDownload(outputPath, meta, isJson, 1, etag, verify);
+            return;
         }
 
         // Build or reuse segments
@@ -862,7 +958,11 @@ export async function download(args: string[], flags: Record<string, string>): P
                 const end = Math.min(start + segmentSize - 1, totalSize - 1);
                 segments.push({ index: i, start, end, bytesWritten: 0, done: false });
             }
-            state = { fileId, totalSize, outputPath, connections: effectiveConns, segments };
+            state = {
+                fileId, totalSize, outputPath, connections: effectiveConns, segments,
+                etag: originEtag,
+                version: meta.current_version ?? null,
+            };
         }
 
         const activeState = state;
@@ -883,25 +983,44 @@ export async function download(args: string[], flags: Record<string, string>): P
         saveState(outputPath, activeState);
 
         // On Ctrl+C, flush progress so the next run can actually resume
+        let fdOpen = true;
+        const closeFd = () => {
+            if (!fdOpen) return;
+            fdOpen = false;
+            try { closeSync(fd); } catch {}
+        };
         const releaseCleanup = onInterrupt(() => {
             bar?.clear();
             saveState(outputPath, activeState);
-            try { closeSync(fd); } catch {}
+            closeFd();
         });
 
         const downloadStart = Date.now();
+        const etagGuard = new EtagGuard(originEtag);
 
         try {
             await runSegmentedDownload({
                 segments: activeState.segments,
                 runSegment: (seg, signal) =>
-                    downloadSegment(presignedUrl, seg, fd, bar, activeState, outputPath, signal),
+                    downloadSegment(presignedUrl, seg, fd, bar, activeState, outputPath, etagGuard, signal),
                 refreshUrl: async () => { presignedUrl = await getPresignedUrl(client, fileId); },
                 onCheckpoint: () => saveState(outputPath, activeState),
             });
+        } catch (err) {
+            if (err instanceof ContentChangedError) {
+                // The file on disk now holds bytes from two versions. Neither
+                // it nor the sidecar may survive: a resume would finish the
+                // mix, and a script might pick up the half-written file.
+                bar?.clear();
+                closeFd();
+                removeState(outputPath);
+                try { unlinkSync(outputPath); } catch {}
+                throw new Error(`${err.message} Nothing was saved; re-run to download the current version.`);
+            }
+            throw err;
         } finally {
             releaseCleanup();
-            closeSync(fd);
+            closeFd();
         }
 
         if (bar) bar.finish();
@@ -909,7 +1028,9 @@ export async function download(args: string[], flags: Record<string, string>): P
         const elapsed = (Date.now() - downloadStart) / 1000;
         debug(`All segments complete. Total: ${formatBytes(totalSize)} in ${elapsed.toFixed(1)}s (${formatBytes(totalSize / elapsed)}/s)`);
 
-        await finishDownload(outputPath, meta, isJson, effectiveConns, originEtag, verify);
+        // When the probe gave no ETag but the ranges did (and all agreed), that
+        // is the ETag to verify against.
+        await finishDownload(outputPath, meta, isJson, effectiveConns, etagGuard.expected, verify);
     } catch (err) {
         fatalError(err);
     }
@@ -936,8 +1057,13 @@ async function finishDownload(
         );
     }
 
+    // `verified` is true only when the bytes were actually checked against a
+    // known origin ETag. A missing or unrecognized ETag keeps the old
+    // behaviour (the download still succeeds) but is never reported as
+    // verified.
+    let verified = false;
     if (verify) {
-        await verifyIntegrity(outputPath, meta.size_bytes, etag);
+        verified = await verifyIntegrity(outputPath, meta.size_bytes, etag);
     } else {
         debug("Content verification disabled via --no-verify");
     }
@@ -946,11 +1072,12 @@ async function finishDownload(
     removeState(outputPath);
 
     if (isJson) {
-        printJson({ ok: true, file: meta.name, path: outputPath, size: written });
+        printJson({ ok: true, file: meta.name, path: outputPath, size: written, verified });
         return;
     }
 
     log(`Saved to ${outputPath}`);
+    if (verify && !verified) log("Content not verified: the server gave no ETag we can check against.");
     const conns = connections > 1 ? ` (${connections} connections)` : "";
     log(`Done. ${formatBytes(written)} written${conns}.`);
 }

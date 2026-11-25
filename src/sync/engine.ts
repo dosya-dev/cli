@@ -1,6 +1,6 @@
 import { nowUnix } from "@dosya-dev/shared";
 import { DosyaClient } from "../client";
-import { compileExcludes, DEFAULT_IGNORES, loadDosyaIgnore } from "./config";
+import { pairExcludes } from "./config";
 import { loadState, saveState } from "./state";
 import { scanLocal, type ScanResult } from "./scan";
 import { SyncRemote, buildRemotePaths } from "./remote";
@@ -163,7 +163,7 @@ export async function runCycle(
     opts: CycleOptions = {},
 ): Promise<CycleResult> {
     const remote = new SyncRemote(client, pair.remoteWorkspaceId);
-    const isExcluded = compileExcludes([...DEFAULT_IGNORES, ...pair.excludes, ...loadDosyaIgnore(pair.local)]);
+    const isExcluded = pairExcludes(pair);
 
     onProgress?.({ kind: "scan" });
     const scan = await scanLocal(pair.local, isExcluded, { oneFileSystem: pair.oneFileSystem });

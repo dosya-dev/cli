@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "fs";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, symlinkSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { runCli } from "../helpers";
@@ -94,5 +94,26 @@ describe("download --recursive does not clobber existing files", () => {
         expect(readFileSync(join(outDir, ".env"), "utf8")).toBe("REMOTE_SENTINEL");
         expect(out).toMatchObject({ ok: true, downloaded: 2, failures: [] });
         expect(exitCode).toBe(0);
+    });
+});
+
+describe("download --recursive never writes through an existing temp file", () => {
+    // The temp `<name>.dosya-partial` was opened without an existence check,
+    // so a file or symlink already at that name was truncated or written
+    // through. It is now created exclusively, with a random name on collision.
+    it("leaves a planted symlink and its target alone and still downloads the file", async () => {
+        if (process.platform === "win32") return; // symlinks need privileges there
+        const victim = `${outDir}-victim.txt`;
+        writeFileSync(victim, "VICTIM");
+        symlinkSync(victim, join(outDir, "new.txt.dosya-partial"));
+        try {
+            const { stdout } = await run([]);
+            const out = JSON.parse(stdout);
+            expect(readFileSync(victim, "utf8")).toBe("VICTIM");
+            expect(readFileSync(join(outDir, "new.txt"), "utf8")).toBe("new");
+            expect(out.downloaded).toBe(1);
+        } finally {
+            rmSync(victim, { force: true });
+        }
     });
 });

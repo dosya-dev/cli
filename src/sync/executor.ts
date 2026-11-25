@@ -5,7 +5,8 @@ import { getLongTimeout } from "../runtime";
 import { loadConfig } from "../config";
 import { debug } from "../output";
 import { SyncRemote, remoteFolderPaths, DEFAULT_SYNC_PARALLEL, UPLOAD_STREAM_THRESHOLD, type UploadItem } from "./remote";
-import { resolveRealWithinRoot } from "./safe-path";
+import { resolveRealWithinRoot, landsInExcluded, unsafeLocalPathReason, downloadToExclusiveTemp } from "./safe-path";
+import { pairExcludes } from "./config";
 import { isPermanentSyncError, PERMANENT_HINT, type RefusedAction } from "./permanent";
 import { DELTA_MAX_BYTES } from "./chunker";
 import { Semaphore } from "../semaphore";
@@ -217,6 +218,9 @@ export async function applyActions(
         }
     };
     const root = pair.local;
+    // The planner's exclude predicate, rebuilt here for the last-moment checks
+    // against what is actually on disk (see landsInExcluded).
+    const isExcluded = pairExcludes(pair);
     const folderCache = new Map<string, string>(remoteFolderPaths(folders, pair.remoteFolderId));
     const cfg = await loadConfig();
     // Block-level delta upload is opt-in (config `sync_delta`) and capped.
@@ -414,7 +418,7 @@ export async function applyActions(
                 const full = resolveRealWithinRoot(root, a.localPath);
                 if (!full) {
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `download ${a.relPath}`, error: `refused: path escapes sync root (${a.localPath})` });
+                    failures.push({ action: `download ${a.relPath}`, error: `refused: ${unsafeLocalPathReason(a.localPath)} (${a.localPath})` });
                     return;
                 }
                 // A download-new is planned only for a path the local scan did
@@ -427,25 +431,36 @@ export async function applyActions(
                     failures.push({ action: `download ${a.relPath}`, error: `refused: a local file already exists at ${a.localPath} and is not part of this sync (ignored or differs only by case)` });
                     return;
                 }
-                const tmp = `${full}.dosya-partial`;
+                // The excludes only ever saw the remote's spelling of the path.
+                // Resolve the folder it would really land in and match that:
+                // `GIT~1`, `.GIT`, or a Unicode lookalike of `.git` all resolve
+                // to the real `.git` on a filesystem that aliases them.
+                if (landsInExcluded(root, a.localPath, isExcluded)) {
+                    results.failedRemoteIds.push(a.remoteId);
+                    failures.push({ action: `download ${a.relPath}`, error: `refused: ${a.localPath} resolves to an excluded local path` });
+                    return;
+                }
+                let tmp: string | null = null;
                 try {
                     const u = byId.get(a.remoteId);
                     if (!u) throw new Error("no download url returned");
                     mkdirSync(dirname(full), { recursive: true });
                     const res = await fetch(u.url, { signal: AbortSignal.timeout(getLongTimeout(600_000)) });
-                    // Check res.ok only - reading the res.body getter before
-                    // Bun.write(res) makes Bun.write hang forever (verified). Let
-                    // Bun.write stream the body itself.
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
-                    await Bun.write(tmp, res);
+                    // Stream into a fresh exclusive temp file: an existing file
+                    // or symlink at the temp name is never truncated or written
+                    // through. The body is read by one reader only (no Bun.write
+                    // on the same response, which hangs once res.body is touched).
+                    tmp = await downloadToExclusiveTemp(res, full);
                     renameSync(tmp, full);
+                    tmp = null;
                     const st = await stat(full); // local truth for the state record
                     results.downloaded.push({ remoteId: a.remoteId, relPath: a.relPath, mtimeMs: st.mtimeMs, size: st.size });
                     applied++;
                     downDone++; downBytes += a.size ?? u.size ?? 0; reportDown();
                 } catch (err) {
                     // Don't leak a half-written temp file on failure.
-                    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+                    if (tmp) try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
                     results.failedRemoteIds.push(a.remoteId);
                     failures.push({ action: `download ${a.relPath}`, error: (err as Error).message });
                 }
@@ -467,7 +482,7 @@ export async function applyActions(
                 const orig = resolveRealWithinRoot(root, a.relPath);
                 if (!orig) {
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `conflict ${a.relPath}`, error: `refused: path escapes sync root (${a.relPath})` });
+                    failures.push({ action: `conflict ${a.relPath}`, error: `refused: ${unsafeLocalPathReason(a.relPath)} (${a.relPath})` });
                     continue;
                 }
                 if (existsSync(orig)) {
@@ -486,25 +501,30 @@ export async function applyActions(
                 const full = resolveRealWithinRoot(root, p.relPath);
                 if (!full) {
                     results.failedRemoteIds.push(p.remoteId);
-                    failures.push({ action: `conflict-download ${p.relPath}`, error: `refused: path escapes sync root (${p.relPath})` });
+                    failures.push({ action: `conflict-download ${p.relPath}`, error: `refused: ${unsafeLocalPathReason(p.relPath)} (${p.relPath})` });
                     return;
                 }
-                const tmp = `${full}.dosya-partial`;
+                if (landsInExcluded(root, p.relPath, isExcluded)) {
+                    results.failedRemoteIds.push(p.remoteId);
+                    failures.push({ action: `conflict-download ${p.relPath}`, error: `refused: ${p.relPath} resolves to an excluded local path` });
+                    return;
+                }
+                let tmp: string | null = null;
                 try {
                     const u = byId.get(p.remoteId);
                     if (!u) throw new Error("no download url returned");
                     mkdirSync(dirname(full), { recursive: true });
                     const res = await fetch(u.url, { signal: AbortSignal.timeout(getLongTimeout(600_000)) });
-                    // See the note above: never touch res.body before Bun.write.
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
-                    await Bun.write(tmp, res);
+                    tmp = await downloadToExclusiveTemp(res, full);
                     renameSync(tmp, full);
+                    tmp = null;
                     const st = await stat(full);
                     results.downloaded.push({ remoteId: p.remoteId, relPath: p.relPath, mtimeMs: st.mtimeMs, size: st.size });
                     applied++;
                     downDone++; downBytes += p.size ?? u.size ?? 0; reportDown();
                 } catch (err) {
-                    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+                    if (tmp) try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
                     results.failedRemoteIds.push(p.remoteId);
                     failures.push({ action: `conflict-download ${p.relPath}`, error: (err as Error).message });
                 }
@@ -523,7 +543,16 @@ export async function applyActions(
             const from = resolveRealWithinRoot(root, a.fromPath);
             if (!to || !from) {
                 results.failedRemoteIds.push(a.remoteId);
-                failures.push({ action: `move-local ${a.fromPath}`, error: `refused: path escapes sync root (${!from ? a.fromPath : a.toPath})` });
+                const bad = !from ? a.fromPath : a.toPath;
+                failures.push({ action: `move-local ${a.fromPath}`, error: `refused: ${unsafeLocalPathReason(bad)} (${bad})` });
+                continue;
+            }
+            // Same last-moment check as download-new: whatever spelling the
+            // remote rename used, the destination's real on-disk location
+            // must not be an excluded or protected path.
+            if (landsInExcluded(root, a.toPath, isExcluded)) {
+                results.failedRemoteIds.push(a.remoteId);
+                failures.push({ action: `move-local ${a.fromPath}`, error: `refused: ${a.toPath} resolves to an excluded local path` });
                 continue;
             }
             // Never rename over a different file. The planner only checks its
@@ -554,7 +583,7 @@ export async function applyActions(
             const target = resolveRealWithinRoot(root, a.localPath);
             if (!target) {
                 results.failedRemoteIds.push(a.remoteId);
-                failures.push({ action: `delete-local ${a.localPath}`, error: `refused: path escapes sync root (${a.localPath})` });
+                failures.push({ action: `delete-local ${a.localPath}`, error: `refused: ${unsafeLocalPathReason(a.localPath)} (${a.localPath})` });
                 continue;
             }
             rmSync(target, { force: true });
