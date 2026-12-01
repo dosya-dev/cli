@@ -1,5 +1,7 @@
 # dosya cli
 
+dosya.dev is cloud storage for photographers, video editors and small teams who work with large files, with no download fees.
+
 The official command-line interface for [dosya.dev](https://dosya.dev) - manage your files from the terminal.
 
 ## Install
