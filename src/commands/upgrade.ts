@@ -122,7 +122,7 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
     if (!expectedChecksum) {
         fatal(
             `The server did not publish a checksum for ${platform}, so this upgrade cannot be verified. ` +
-            `Download the binary manually from https://dosya.dev/developer/cli instead.`,
+            `Download the binary manually from https://dosya.dev/developer/cli/ instead.`,
             EXIT.ERROR,
         );
     }
@@ -131,7 +131,7 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
         fatal(
             `The server published a malformed checksum for ${platform}, so this upgrade ` +
             `cannot be verified. This is a broken release rather than a tampered download - ` +
-            `report it, and install manually from https://dosya.dev/developer/cli meanwhile.`,
+            `report it, and install manually from https://dosya.dev/developer/cli/ meanwhile.`,
             EXIT.ERROR,
         );
     }

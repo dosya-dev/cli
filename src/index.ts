@@ -67,7 +67,7 @@ Exit codes:
 
 Run 'dosya <command> --help' for command-specific help.
 
-https://dosya.dev/developer/cli`;
+https://dosya.dev/developer/cli/`;
 
 let interrupted = false;
 
