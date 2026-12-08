@@ -1,10 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync, utimesSync } from "fs";
+import { mkdtempSync, writeFileSync, rmSync, utimesSync, existsSync, statSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import {
-    uploadMultipart, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar,
-    type ResumableInfo,
+    uploadMultipart, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, isUploadSidecarName,
+    type ResumableInfo, type UploadDestination,
 } from "../../src/multipart";
 
 let dir: string;
@@ -144,30 +144,32 @@ describe("uploadMultipart", () => {
     });
 });
 
+const DEST: UploadDestination = { workspace_id: "ws_1", folder_id: "fld_D", file_id: null, file_name: "big.bin" };
+
 describe("upload session sidecar", () => {
     it("round-trips a session", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable()));
-        const loaded = loadUploadSession(filePath, SIZE, API_BASE);
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        const loaded = loadUploadSession(filePath, SIZE, API_BASE, DEST);
         expect(loaded?.session_id).toBe("upl_9");
     });
 
     it("rejects a sidecar when the file size changed", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable()));
-        expect(loadUploadSession(filePath, SIZE + 1, API_BASE)).toBeNull();
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        expect(loadUploadSession(filePath, SIZE + 1, API_BASE, DEST)).toBeNull();
     });
 
     it("rejects a sidecar when the file was modified", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable()));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
         // Resuming against edited content would assemble a corrupt object
         const future = new Date(Date.now() + 60_000);
         utimesSync(filePath, future, future);
-        expect(loadUploadSession(filePath, SIZE, API_BASE)).toBeNull();
+        expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)).toBeNull();
     });
 
     it("returns null once removed", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable()));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
         removeUploadSession(filePath);
-        expect(loadUploadSession(filePath, SIZE, API_BASE)).toBeNull();
+        expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)).toBeNull();
     });
 
     it("rejects a sidecar whose resume URLs point at a foreign origin", () => {
@@ -186,9 +188,9 @@ describe("upload session sidecar", () => {
         // and the planted file is what is on disk.
         writeFileSync(
             `${filePath}.dosya-upload`,
-            JSON.stringify(makeSidecar(filePath, "upl_9", SIZE, hostile)),
+            JSON.stringify(makeSidecar(filePath, "upl_9", SIZE, hostile, DEST)),
         );
-        expect(loadUploadSession(filePath, SIZE, API_BASE)).toBeNull();
+        expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)).toBeNull();
     });
 
     it("rejects a sidecar when even one resume URL is foreign", () => {
@@ -201,9 +203,9 @@ describe("upload session sidecar", () => {
         };
         writeFileSync(
             `${filePath}.dosya-upload`,
-            JSON.stringify(makeSidecar(filePath, "upl_9", SIZE, mixed)),
+            JSON.stringify(makeSidecar(filePath, "upl_9", SIZE, mixed, DEST)),
         );
-        expect(loadUploadSession(filePath, SIZE, API_BASE)).toBeNull();
+        expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)).toBeNull();
     });
 
     it("accepts a sidecar whose URLs are same-origin absolute", () => {
@@ -216,8 +218,55 @@ describe("upload session sidecar", () => {
         };
         writeFileSync(
             `${filePath}.dosya-upload`,
-            JSON.stringify(makeSidecar(filePath, "upl_9", SIZE, ok)),
+            JSON.stringify(makeSidecar(filePath, "upl_9", SIZE, ok, DEST)),
         );
-        expect(loadUploadSession(filePath, SIZE, API_BASE)?.session_id).toBe("upl_9");
+        expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)?.session_id).toBe("upl_9");
+    });
+
+    // Bug report 2026-12-05, issue 7: an interrupted upload to folder D,
+    // re-run with --folder E, completed into D and reported success.
+    it("does not resume a session opened for another folder", () => {
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, folder_id: "fld_E" })).toBeNull();
+        expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, folder_id: null })).toBeNull();
+    });
+
+    it("does not resume a session for another workspace, name or version target", () => {
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, workspace_id: "ws_2" })).toBeNull();
+        expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, file_name: "other.bin" })).toBeNull();
+        expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, file_id: "file_1" })).toBeNull();
+    });
+
+    it("keeps the other destination's sidecar on disk (a new session replaces it)", () => {
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, folder_id: "fld_E" });
+        expect(existsSync(`${filePath}.dosya-upload`)).toBe(true);
+    });
+
+    it("never resumes a sidecar written before destinations were recorded", () => {
+        const legacy = makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST) as { dest?: unknown };
+        delete legacy.dest;
+        writeFileSync(`${filePath}.dosya-upload`, JSON.stringify(legacy));
+        expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)).toBeNull();
+    });
+
+    it("writes the sidecar owner-only (0600)", () => {
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        expect(statSync(`${filePath}.dosya-upload`).mode & 0o777).toBe(0o600);
+    });
+});
+
+// Bug report 2026-12-05, issue 10: `upload -r` uploaded leftover sidecars.
+describe("isUploadSidecarName", () => {
+    it("matches the sidecar and its temp file", () => {
+        expect(isUploadSidecarName("big.bin.dosya-upload")).toBe(true);
+        expect(isUploadSidecarName("big.bin.dosya-upload.4242.tmp")).toBe(true);
+    });
+
+    it("does not match ordinary files", () => {
+        expect(isUploadSidecarName("big.bin")).toBe(false);
+        expect(isUploadSidecarName("notes-dosya-upload.txt")).toBe(false);
+        expect(isUploadSidecarName("big.bin.dosya-upload.tmp")).toBe(false);
     });
 });

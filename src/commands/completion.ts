@@ -59,7 +59,7 @@ _dosya_completions() {
             return 0
             ;;
         sync)
-            COMPREPLY=( $(compgen -W "add list status run watch stop remove --mode --conflict --exclude --dry-run --daemon --force -f --workspace -w --json -j --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "add list status run watch stop remove --mode --conflict --exclude --dry-run --allow-deletes --daemon --force -f --workspace -w --json -j --help" -- "$cur") )
             return 0
             ;;
         download)
@@ -260,6 +260,7 @@ _dosya() {
                         '--conflict[Conflict strategy]:strategy:(last-write-wins keep-both)' \\
                         '--exclude[Ignore glob]:glob' \\
                         '--dry-run[Plan without transferring]' \\
+                        '--allow-deletes[Apply deletions the safety check held back]' \\
                         '--daemon[Run in the background]' \\
                         '--force[Skip confirmation]' \\
                         '--json[Output as JSON]'
@@ -441,6 +442,7 @@ complete -c dosya -n '__fish_seen_subcommand_from sync' -l mode -x -a 'two-way p
 complete -c dosya -n '__fish_seen_subcommand_from sync' -l conflict -x -a 'last-write-wins keep-both' -d 'Conflict strategy'
 complete -c dosya -n '__fish_seen_subcommand_from sync' -l exclude -x -d 'Ignore glob'
 complete -c dosya -n '__fish_seen_subcommand_from sync' -l dry-run -d 'Plan without transferring'
+complete -c dosya -n '__fish_seen_subcommand_from sync' -l allow-deletes -d 'Apply deletions the safety check held back'
 complete -c dosya -n '__fish_seen_subcommand_from sync' -l daemon -d 'Run in the background'
 
 # trash / versions subcommands

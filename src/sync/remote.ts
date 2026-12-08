@@ -8,6 +8,7 @@ import type { FolderNode } from "../resolver";
 import type { RemoteFile } from "./types";
 import { isSafeRelPath } from "./safe-path";
 import { debug } from "../output";
+import { ApiError } from "../errors";
 
 /** Default concurrent transfers for sync (tunable via config `sync_parallel`). */
 export const DEFAULT_SYNC_PARALLEL = 8;
@@ -24,8 +25,17 @@ export const UPLOAD_STREAM_THRESHOLD = 8 * 1024 * 1024; // 8 MiB
 export interface UploadNewOpts {
     /** Fires after each successful PUT with the running count and file size. */
     onProgress?: (done: number, bytes: number) => void;
-    /** Fires when a single file fails to upload (the batch still continues). */
-    onError?: (name: string, err: Error) => void;
+    /**
+     * Fires when a single file fails to upload (the batch still continues):
+     * a failed PUT, or a file the server refused at the manifest or commit.
+     * Keyed by the item's relPath, so the caller can tie it back to its action.
+     */
+    onError?: (relPath: string, err: Error) => void;
+    /**
+     * Fires for a file the manifest skipped because the destination folder
+     * already holds a file with the same name and size. Nothing was uploaded.
+     */
+    onSkip?: (relPath: string) => void;
     /** Max concurrent PUTs (default {@link DEFAULT_SYNC_PARALLEL}). */
     concurrency?: number;
 }
@@ -55,6 +65,9 @@ export interface UploadedNewFile {
 }
 
 const SYNC_HEADER = { "X-Dosya-Sync": "1" };
+
+/** Back-off while every upload slot is taken (about 75 s in all). */
+export const SLOT_WAIT_DELAYS = [2000, 4000, 8000, 15000, 15000, 30000];
 
 interface SnapshotFile {
     id: string;
@@ -152,10 +165,50 @@ export class SyncRemote {
     private async req<T>(path: string, opts: { method: string; body?: unknown } = { method: "GET" }): Promise<T> {
         const res = await this.client.request<T>(path, { ...opts, headers: SYNC_HEADER });
         if (!res.ok) {
-            const e = res.data as unknown as { error?: string };
-            throw new Error(e?.error ?? `HTTP ${res.status} for ${path}`);
+            const e = res.data as unknown as { error?: string; error_code?: string };
+            // An ApiError, not a bare Error: the status and the server's
+            // error_code are what tell "wait for an upload slot" apart from a
+            // refusal (see initWithSlotWait).
+            throw new ApiError(e?.error ?? `HTTP ${res.status} for ${path}`, res.status, e?.error_code);
         }
         return res.data;
+    }
+
+    /**
+     * How many upload sessions this member may hold open at once, or null when
+     * there is no cap or it cannot be read. Failing open is deliberate, as in
+     * the upload command: this only moves a refusal earlier.
+     */
+    async maxConcurrentUploads(): Promise<number | null> {
+        try {
+            const d = await this.req<{ max_concurrent_uploads?: number | null }>(
+                `/api/workspaces/${encodeURIComponent(this.workspaceId)}/upload-limits`, { method: "GET" },
+            );
+            const n = d.max_concurrent_uploads;
+            return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null;
+        } catch (err) {
+            debug(`sync: upload-limits unavailable (${(err as Error).message})`);
+            return null;
+        }
+    }
+
+    /**
+     * POST /api/upload/init, waiting for a free slot when the workspace's
+     * concurrent-upload cap is reached. The executor already keeps its own
+     * sessions under the cap; this covers sessions held by another client of
+     * the same member (a desktop app, a second CLI run).
+     */
+    private async initWithSlotWait<T>(body: Record<string, unknown>, name: string): Promise<T> {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                return await this.req<T>("/api/upload/init", { method: "POST", body });
+            } catch (err) {
+                const isSlotLimit = err instanceof ApiError && err.code === "concurrent_upload_limit";
+                if (!isSlotLimit || attempt >= SLOT_WAIT_DELAYS.length) throw err;
+                debug(`sync: no upload slot for ${name}; waiting ${SLOT_WAIT_DELAYS[attempt]}ms`);
+                await Bun.sleep(SLOT_WAIT_DELAYS[attempt]);
+            }
+        }
     }
 
     /** The workspace's default upload region (needed by manifest/commit). */
@@ -221,6 +274,7 @@ export class SyncRemote {
 
             const manifest = await this.req<{
                 uploads: { relPath: string; fileId: string; r2Key: string; name: string; url: string; size: number; folderId: string | null; contentType: string; ext: string | null }[];
+                refused?: { relPath: string; error: string }[];
             }>("/api/sync/manifest", {
                 method: "POST",
                 body: {
@@ -232,6 +286,17 @@ export class SyncRemote {
             });
 
             const byRel = new Map(slice.map(i => [i.relPath, i]));
+            // Every item comes back as exactly one of: an upload URL, a refusal,
+            // or a skip (already there by name and size). Refusals and skips
+            // used to vanish without a word, so a run that uploaded nothing
+            // could still report 0 failures.
+            const answered = new Set<string>();
+            for (const u of manifest.uploads ?? []) answered.add(u.relPath);
+            for (const r of manifest.refused ?? []) {
+                answered.add(r.relPath);
+                if (byRel.has(r.relPath)) opts.onError?.(r.relPath, new Error(r.error || "refused by the server"));
+            }
+            for (const i of slice) if (!answered.has(i.relPath)) opts.onSkip?.(i.relPath);
             type CommitFile = { file_id: string; r2_key: string; name: string; size: number; folder_id: string | null; content_type: string; ext: string | null };
             type PutOutcome = { cf: CommitFile; relPath: string };
 
@@ -252,23 +317,32 @@ export class SyncRemote {
                     opts.onProgress?.(++putDone, item.size);
                     return { cf: { file_id: u.fileId, r2_key: u.r2Key, name: u.name, size: u.size, folder_id: u.folderId, content_type: u.contentType, ext: u.ext }, relPath: u.relPath };
                 } catch (err) {
-                    opts.onError?.(u.name, err as Error);
+                    opts.onError?.(u.relPath, err as Error);
                     return null;
                 }
             })));
 
             const done = results.filter((f): f is PutOutcome => f !== null);
             if (done.length > 0) {
-                const commit = await this.req<{ committed: number; committed_at?: number }>("/api/sync/commit", {
+                const commit = await this.req<{ committed: number; committed_at?: number; refused?: { file_id: string; error: string }[] }>("/api/sync/commit", {
                     method: "POST",
                     body: { workspace_id: this.workspaceId, region, files: done.map(d => d.cf) },
                 });
-                committed += commit.committed ?? done.length;
+                // A file the commit refused did NOT land: its id names no row.
+                // Recording it as uploaded is what turned a refused edit into a
+                // local delete one run later (bug report 2026-12-05, issue 2).
+                const refused = new Map((commit.refused ?? []).map(r => [r.file_id, r.error]));
+                const landed = done.filter(d => !refused.has(d.cf.file_id));
+                for (const d of done) {
+                    const why = refused.get(d.cf.file_id);
+                    if (why !== undefined) opts.onError?.(d.relPath, new Error(`not committed: ${why || "refused by the server"}`));
+                }
+                committed += landed.length;
                 // committed_at is the updated_at every row in this batch got; an
                 // older server omits it → null → the engine falls back to the
                 // snapshot read-back instead of guessing a timestamp.
                 const ts = typeof commit.committed_at === "number" ? commit.committed_at : null;
-                for (const d of done) {
+                for (const d of landed) {
                     files.push({ relPath: d.relPath, fileId: d.cf.file_id, name: d.cf.name, folderId: d.cf.folder_id, size: d.cf.size, updatedAt: ts, version: 1 });
                 }
             }
@@ -287,7 +361,8 @@ export class SyncRemote {
      */
     async uploadViaInit(localPath: string, name: string, size: number, mime: string, folderId: string | null, fileId: string | null): Promise<UploadResult> {
         // Reuse an interrupted session for this exact file (cross-run resume).
-        const resumed = loadUploadSession(localPath, size, this.client.apiBase);
+        const dest = { workspace_id: this.workspaceId, folder_id: folderId, file_id: fileId, file_name: name };
+        const resumed = loadUploadSession(localPath, size, this.client.apiBase, dest);
         let sessionId: string;
         let uploadUrl: string;
         let resumable: ResumableInfo | null;
@@ -297,15 +372,15 @@ export class SyncRemote {
             uploadUrl = `/api/upload/${resumed.session_id}`;
             resumable = resumed.resumable;
         } else {
-            const init = await this.req<{ session_id: string; upload_url: string; resumable: ResumableInfo | null }>("/api/upload/init", {
-                method: "POST",
-                body: { workspace_id: this.workspaceId, file_name: name, file_size: size, mime_type: mime, folder_id: folderId, ...(fileId ? { file_id: fileId } : {}) },
-            });
+            const init = await this.initWithSlotWait<{ session_id: string; upload_url: string; resumable: ResumableInfo | null }>(
+                { workspace_id: this.workspaceId, file_name: name, file_size: size, mime_type: mime, folder_id: folderId, ...(fileId ? { file_id: fileId } : {}) },
+                name,
+            );
             sessionId = init.session_id;
             uploadUrl = init.upload_url;
             resumable = init.resumable;
             // Persist before sending bytes so an interrupt mid-upload can resume.
-            if (resumable) saveUploadSession(localPath, makeSidecar(localPath, sessionId, size, resumable));
+            if (resumable) saveUploadSession(localPath, makeSidecar(localPath, sessionId, size, resumable, dest));
         }
 
         if (resumable) {

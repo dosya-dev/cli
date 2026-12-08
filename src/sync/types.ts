@@ -98,4 +98,10 @@ export type SyncAction =
     | { kind: "delete-local"; localPath: string; remoteId: string; relPath: string }
     | { kind: "delete-remote"; remoteId: string; relPath: string }
     | { kind: "move-local"; fromPath: string; toPath: string; remoteId: string }
-    | { kind: "conflict"; relPath: string; remoteId: string; localMtimeMs: number; remoteUpdatedAt: number; remoteSize?: number };
+    /**
+     * `localPath` is set when the local copy to preserve is not at `relPath`:
+     * a file renamed on the server while it was edited locally keeps the
+     * edit as a conflicted copy at its old path, and the server's version is
+     * pulled to the new one.
+     */
+    | { kind: "conflict"; relPath: string; remoteId: string; localMtimeMs: number; remoteUpdatedAt: number; remoteSize?: number; localPath?: string };

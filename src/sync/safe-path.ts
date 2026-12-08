@@ -261,7 +261,7 @@ export function openExclusiveTemp(finalPath: string): { fd: number; path: string
  * to rename into place. On failure the temp file is removed before the error
  * is rethrown.
  */
-export async function downloadToExclusiveTemp(res: Response, finalPath: string): Promise<string> {
+export async function downloadToExclusiveTemp(res: Response, finalPath: string, onChunk?: (bytes: number) => void): Promise<string> {
     const { fd, path } = openExclusiveTemp(finalPath);
     try {
         if (res.body) {
@@ -272,6 +272,7 @@ export async function downloadToExclusiveTemp(res: Response, finalPath: string):
                 if (done) break;
                 writeSync(fd, value, 0, value.byteLength, offset);
                 offset += value.byteLength;
+                onChunk?.(value.byteLength);
             }
         }
         closeSync(fd);

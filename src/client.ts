@@ -2,12 +2,13 @@ import { debug } from "./output";
 import { ApiError, AuthError, MaintenanceError, NetworkError, httpErrorMessage } from "./errors";
 import { getRequestTimeout } from "./runtime";
 import { DEVICE_ID_HEADER, getDeviceId } from "./device-id";
+import { loadBookmark, saveBookmark, newerBookmark, isWellFormedBookmark } from "./bookmark-store";
 
 export { ApiError, AuthError, MaintenanceError, NetworkError };
 
 /** Build a client that honours the global `--timeout` flag. */
 export function createClient(apiBase: string, apiKey: string): DosyaClient {
-    return new DosyaClient(apiBase, apiKey, getRequestTimeout());
+    return new DosyaClient(apiBase, apiKey, getRequestTimeout(), { persistBookmark: true });
 }
 
 export interface ApiResponse<T = unknown> {
@@ -65,14 +66,36 @@ export class DosyaClient {
     /**
      * Latest D1 bookmark from the API. Echoing it back keeps our reads at least
      * as fresh as our own last write, now that reads can be served by a replica.
-     * In-memory only and per-process - it is request state, not a credential.
+     * Request state, not a credential. With `persistBookmark` (the CLI's own
+     * clients, via createClient) it is also carried between runs - see
+     * ./bookmark-store.ts for why one process is not enough.
      */
     private d1Bookmark: string | null = null;
+    private readonly persistBookmark: boolean;
 
-    constructor(apiBase: string, apiKey: string, defaultTimeout = 30_000) {
+    constructor(apiBase: string, apiKey: string, defaultTimeout = 30_000, opts: { persistBookmark?: boolean } = {}) {
         this.apiBase = apiBase.replace(/\/$/, "");
         this.apiKey = apiKey;
         this.defaultTimeout = defaultTimeout;
+        this.persistBookmark = opts.persistBookmark === true;
+        if (this.persistBookmark) this.d1Bookmark = loadBookmark(this.apiBase);
+    }
+
+    /** The bookmark this client sends; exposed for tests. */
+    get bookmark(): string | null {
+        return this.d1Bookmark;
+    }
+
+    /**
+     * Keep the newest bookmark seen. Parallel requests can answer out of
+     * order, and an older bookmark must not replace a newer one.
+     */
+    private noteBookmark(value: string | null): void {
+        if (!value || !isWellFormedBookmark(value)) return;
+        const next = newerBookmark(this.d1Bookmark, value);
+        if (next === this.d1Bookmark) return;
+        this.d1Bookmark = next;
+        if (this.persistBookmark && next) saveBookmark(this.apiBase, next);
     }
 
     /**
@@ -178,8 +201,7 @@ export class DosyaClient {
 
                 debug(`${method} ${url} → ${response.status}`);
 
-                const bookmark = response.headers.get("x-d1-bookmark");
-                if (bookmark) this.d1Bookmark = bookmark;
+                this.noteBookmark(response.headers.get("x-d1-bookmark"));
 
                 // Auth errors - never retry. A 401 almost always means the key
                 // is bad, so the re-auth hint is the most useful thing to say. A

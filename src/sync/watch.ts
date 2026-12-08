@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "fs";
 import { DosyaClient } from "../client";
 import { log, debug } from "../output";
-import { runCycle } from "./engine";
+import { runCycle, describeHeldBack } from "./engine";
 import type { SyncPair } from "./types";
 
 const DEBOUNCE_MS = 800;
@@ -15,6 +15,7 @@ export async function watchPair(client: DosyaClient, pair: SyncPair): Promise<vo
     let timer: ReturnType<typeof setTimeout> | null = null;
     let running = false;
     let dirty = false;
+    let lastHeld = "";
 
     function schedule(): void {
         if (timer) clearTimeout(timer);
@@ -30,6 +31,11 @@ export async function watchPair(client: DosyaClient, pair: SyncPair): Promise<vo
                 log(`[${pair.id}] applied ${res.applied}${res.conflicts ? `, ${res.conflicts} conflict(s)` : ""}${res.failures.length ? `, ${res.failures.length} failure(s)` : ""}`);
             }
             for (const f of res.failures) console.error(`  failed: ${f.action}: ${f.error}`);
+            // Once per change in what is held, not on every poll.
+            const held = describeHeldBack(res.heldBack);
+            const key = held ? `${res.heldBack.reason}:${res.heldBack.count}` : "";
+            if (held && key !== lastHeld) console.error(`[${pair.id}] ${held}`);
+            lastHeld = key;
         } catch (err) {
             console.error(`[${pair.id}] sync error: ${(err as Error).message}`);
         } finally {

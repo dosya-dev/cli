@@ -134,6 +134,11 @@ dosya download <id> -o - | tar xz           # Stream to stdout for pipelines
 
 Interrupted downloads resume automatically - re-run the same command.
 
+A download is written to `<file>.dosya-part` and only moved into place once it
+is complete and verified, so a failed or corrupt transfer never touches a file
+that is already there (even with `--force`). A transfer fails only when no data
+arrives for a minute; a slow connection that keeps delivering is never cut off.
+
 Downloaded content is verified against the origin's ETag (MD5, or the S3
 composite form for multipart objects), so silent corruption is caught rather
 than written out as a good file. Formats that can't be checked are skipped
@@ -152,7 +157,8 @@ Files over 50 MB use a resumable multipart upload: parts are transferred
 concurrently, retried individually, and an interrupted upload picks up where it
 stopped when you re-run the same command. Progress is tracked in a
 `<file>.dosya-upload` sidecar, which is removed on success and ignored if the
-file changes underneath it.
+file changes underneath it or the command names a different destination
+(workspace, folder or file). Sidecars are never uploaded by `upload -r`.
 
 Smaller files use a single request, retried by reopening the stream.
 
@@ -173,6 +179,11 @@ dosya sync stop                                  # Stop the background watcher
 dosya sync status                                # Tracked files, last sync, daemon state
 dosya sync remove <pair-id>                      # Stop syncing (files left in place)
 ```
+
+**Deletion safety:** when a run would delete more than half of the tracked
+files, or a folder could not be read, the deletions are held back and reported.
+They stay pending (nothing is copied back) until you confirm them with
+`dosya sync run --allow-deletes` or restore the files.
 
 **Modes:** `two-way` (default, mirror) · `push` (upload + mirror local deletions) ·
 `push-safe` (upload only, never delete on the cloud) · `pull` (download + mirror

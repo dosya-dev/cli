@@ -85,11 +85,15 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
 });
 
-/** What an interrupted 2-connection run of version 1 leaves on disk. */
+/**
+ * What an interrupted 2-connection run of version 1 leaves on disk. The bytes
+ * live in the part file; the destination itself is only written once the
+ * download is complete and verified.
+ */
 function leavePartialV1(extra: { etag?: string | null; version?: number | null } = {}) {
     const partial = Buffer.alloc(SIZE, 0);
     V1.copy(partial, 0, 0, HALF);
-    writeFileSync(output, partial);
+    writeFileSync(`${output}.dosya-part`, partial);
     writeFileSync(`${output}.dosya-download`, JSON.stringify({
         fileId: "file_demo",
         totalSize: SIZE,

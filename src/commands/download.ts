@@ -1,5 +1,6 @@
 import { join, dirname } from "path";
-import { existsSync, statSync, mkdirSync, openSync, writeSync, closeSync, ftruncateSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "fs";
+import { existsSync, statSync, lstatSync, constants as fsConstants, mkdirSync, openSync, writeSync, closeSync, ftruncateSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "fs";
+import { StallTimer } from "../stall";
 import { formatBytes } from "@dosya-dev/shared";
 import { createClient, DosyaClient } from "../client";
 import { requireAuth, type DosyaConfig } from "../config";
@@ -79,7 +80,6 @@ interface DownloadState {
 const DEFAULT_CONNECTIONS = 8;
 const MAX_CONNECTIONS = 16;
 const MIN_SEGMENT_SIZE = 5 * 1024 * 1024; // 5 MB
-const SEGMENT_TIMEOUT = 120_000; // 2 min per segment attempt
 const RETRY_DELAYS = [1000, 3000, 8000];
 const STATE_FLUSH_INTERVAL = 2000; // persist resume state at most every 2s
 
@@ -146,6 +146,27 @@ function sidecarPath(outputPath: string): string {
     return outputPath + ".dosya-download";
 }
 
+/**
+ * Where a download is written until it is complete AND verified. Only then is
+ * it renamed over the destination, so a failed or corrupt transfer never
+ * touches the file that was there before. Writing straight into the
+ * destination left `--force` over an existing file as zeros after a failed
+ * transfer, or as corrupt bytes after a failed integrity check (bug report
+ * 2026-12-05, M1 and M3). The sync scanner ignores this suffix.
+ */
+export function partPathFor(outputPath: string): string {
+    return outputPath + ".dosya-part";
+}
+
+/** A regular file at `p`, not a symlink or anything else. */
+function isPlainFile(p: string): boolean {
+    try {
+        return lstatSync(p).isFile();
+    } catch {
+        return false;
+    }
+}
+
 function loadState(outputPath: string): DownloadState | null {
     const p = sidecarPath(outputPath);
     if (!existsSync(p)) return null;
@@ -171,18 +192,6 @@ function removeState(outputPath: string): void {
     try { unlinkSync(sidecarPath(outputPath)); } catch {}
 }
 
-/**
- * Abort when either the caller cancels or the per-attempt timeout elapses.
- *
- * Passing only the cancel signal (as this used to) meant a stalled connection
- * had no timeout at all and the download hung forever.
- */
-function withTimeout(cancelSignal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    if (!cancelSignal) return timeout;
-    // AbortSignal.any is available in Bun and Node >= 20
-    return AbortSignal.any([cancelSignal, timeout]);
-}
 
 async function getPresignedUrl(client: DosyaClient, fileId: string): Promise<string> {
     // Use redirect: "manual" to capture the presigned URL without downloading the file
@@ -217,7 +226,9 @@ async function downloadSegment(
     cancelSignal?: AbortSignal,
 ): Promise<void> {
     let attempts = 0;
+    let stall: StallTimer | null = null;
 
+    try {
     while (attempts <= RETRY_DELAYS.length) {
         if (cancelSignal?.aborted) return;
 
@@ -228,9 +239,13 @@ async function downloadSegment(
             debug(`Seg ${seg.index}: ${attempts > 0 ? `retry ${attempts}, ` : ""}range ${rangeStart}-${seg.end}`);
 
             const segStart = Date.now();
+            // A stall timer, not a fixed deadline: a segment on a slow link
+            // keeps going as long as bytes keep arriving (../stall.ts).
+            stall?.clear();
+            stall = new StallTimer(undefined, cancelSignal);
             const res = await fetch(url, {
                 headers: { Range: `bytes=${rangeStart}-${seg.end}` },
-                signal: withTimeout(cancelSignal, SEGMENT_TIMEOUT),
+                signal: stall.signal,
             });
 
             if (res.status === 403) {
@@ -268,6 +283,7 @@ async function downloadSegment(
                 if (cancelSignal?.aborted) { await reader.cancel().catch(() => {}); return; }
                 const { done, value } = await reader.read();
                 if (done) break;
+                stall.touch();
                 writeSync(fd, value, 0, value.byteLength, offset);
                 offset += value.byteLength;
                 seg.bytesWritten += value.byteLength;
@@ -297,6 +313,9 @@ async function downloadSegment(
             debug(`Seg ${seg.index}: retry ${attempts}/${RETRY_DELAYS.length} after: ${(err as Error).message}`);
             await Bun.sleep(RETRY_DELAYS[attempts - 1]);
         }
+    }
+    } finally {
+        stall?.clear();
     }
 }
 
@@ -362,15 +381,23 @@ async function downloadSingle(
     outputPath: string,
     bar: ProgressBar | null,
 ): Promise<string | null> {
-    const res = await fetch(url, { signal: AbortSignal.timeout(getLongTimeout(600_000)) });
+    const stall = new StallTimer();
+    let res: Response;
+    try {
+        res = await fetch(url, { signal: stall.signal });
+    } catch (err) {
+        stall.clear();
+        throw err;
+    }
     // Presigned URLs live ~5 minutes; a slow single-connection transfer can
     // outlast one, and the caller needs to tell that apart from a real failure.
     if (res.status === 403) {
+        stall.clear();
         await res.body?.cancel().catch(() => {});
         throw new UrlExpiredError();
     }
-    if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
-    if (!res.body) throw new Error("No response body");
+    if (!res.ok) { stall.clear(); throw new Error(`Download failed: HTTP ${res.status}`); }
+    if (!res.body) { stall.clear(); throw new Error("No response body"); }
 
     const reader = res.body.getReader();
     // Download to a temp path so an aborted transfer never clobbers a good file.
@@ -388,6 +415,7 @@ async function downloadSingle(
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            stall.touch();
             writeSync(fd, value, 0, value.byteLength, offset);
             offset += value.byteLength;
             if (bar) bar.update(value.byteLength);
@@ -400,6 +428,7 @@ async function downloadSingle(
         try { unlinkSync(tmpPath); } catch {}
         throw err;
     } finally {
+        stall.clear();
         releaseCleanup();
     }
 }
@@ -516,7 +545,12 @@ async function compositeEtag(path: string, partSize: number, partCount: number):
  * composite for multipart ones; anything else is skipped rather than guessed at,
  * so this never produces a false alarm.
  */
-async function verifyIntegrity(outputPath: string, size: number, etag: string | null): Promise<boolean> {
+/** The downloaded bytes do not match the origin's ETag. */
+export class IntegrityError extends Error {
+    constructor(message: string) { super(message); this.name = "IntegrityError"; }
+}
+
+export async function verifyIntegrity(outputPath: string, size: number, etag: string | null): Promise<boolean> {
     if (!etag) {
         debug("No ETag from origin - skipping content verification");
         return false;
@@ -525,7 +559,7 @@ async function verifyIntegrity(outputPath: string, size: number, etag: string | 
     if (/^[0-9a-f]{32}$/.test(etag)) {
         const actual = await md5File(outputPath);
         if (actual !== etag) {
-            fatal(`Integrity check failed: content MD5 ${actual} does not match origin ETag ${etag}.`);
+            throw new IntegrityError(`Integrity check failed: content MD5 ${actual} does not match origin ETag ${etag}.`);
         }
         debug(`Content verified against ETag (md5 ${actual})`);
         return true;
@@ -542,7 +576,7 @@ async function verifyIntegrity(outputPath: string, size: number, etag: string | 
         }
         const actual = await compositeEtag(outputPath, partSize, partCount);
         if (actual !== etag) {
-            fatal(`Integrity check failed: computed ETag ${actual} does not match origin ETag ${etag}.`);
+            throw new IntegrityError(`Integrity check failed: computed ETag ${actual} does not match origin ETag ${etag}.`);
         }
         debug(`Content verified against composite ETag (${actual})`);
         return true;
@@ -567,16 +601,20 @@ async function downloadToStdout(
     let url = initialUrl;
 
     for (let attempt = 0; ; attempt++) {
-        const res = await fetch(url, { signal: AbortSignal.timeout(getLongTimeout(600_000)) });
+        // Stall-based, like every other download path; a slow consumer on
+        // the pipe is not a stall, so draining counts as progress too.
+        const stall = new StallTimer();
+        const res = await fetch(url, { signal: stall.signal }).catch((err) => { stall.clear(); throw err; });
 
         if (res.status === 403 && attempt < maxRefreshes) {
+            stall.clear();
             await res.body?.cancel().catch(() => {});
             debug(`Presigned URL expired, refreshing (attempt ${attempt + 1}/${maxRefreshes})`);
             url = await refreshUrl();
             continue;
         }
-        if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
-        if (!res.body) throw new Error("No response body");
+        if (!res.ok) { stall.clear(); throw new Error(`Download failed: HTTP ${res.status}`); }
+        if (!res.body) { stall.clear(); throw new Error("No response body"); }
 
         // Bun.write(Bun.stdout, response) never settles when stdout is a pipe
         // or redirect, so pump explicitly and respect backpressure from a slow
@@ -587,17 +625,63 @@ async function downloadToStdout(
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
+                stall.touch();
                 if (!process.stdout.write(value)) {
                     await new Promise<void>(resolve => process.stdout.once("drain", resolve));
+                    stall.touch();
                 }
                 written += value.byteLength;
             }
         } finally {
+            stall.clear();
             reader.releaseLock();
         }
 
         debug(`stdout: wrote ${written} bytes`);
         return;
+    }
+}
+
+/**
+ * Refuse an output path that is a symbolic link (Strix pentest 2026-12-01,
+ * F53). The parallel transfer opened it with a plain "w", which follows a
+ * link at the final component: the bytes landed at the link's target, an
+ * existing target was truncated first, and a dangling link skipped the
+ * overwrite prompt altogether (existsSync follows it) while the CLI reported
+ * the named path. A link is never what the user meant to overwrite, so name
+ * it and stop.
+ */
+export function refuseSymlinkOutput(outputPath: string): void {
+    let isLink = false;
+    try {
+        isLink = lstatSync(outputPath).isSymbolicLink();
+    } catch {
+        return; // nothing there yet
+    }
+    if (isLink) {
+        throw new Error(`Refusing to write to ${outputPath}: it is a symbolic link. Remove it or choose another --output path.`);
+    }
+}
+
+/**
+ * Open the parallel transfer's output file without following a symlink at
+ * its final component: refused up front (refuseSymlinkOutput), and opened
+ * with O_NOFOLLOW where the platform has it, so a link planted between the
+ * check and the open fails (ELOOP) instead of being written through. Fresh
+ * downloads create/truncate; a resume opens the existing partial file.
+ */
+export function openParallelOutput(outputPath: string, resuming: boolean): number {
+    refuseSymlinkOutput(outputPath);
+    const flags = fsConstants.O_RDWR
+        | (resuming ? 0 : fsConstants.O_CREAT | fsConstants.O_TRUNC)
+        | (fsConstants.O_NOFOLLOW ?? 0);
+    try {
+        return openSync(outputPath, flags, 0o644);
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+            throw new Error(`Refusing to write to ${outputPath}: it is a symbolic link. Remove it or choose another --output path.`);
+        }
+        throw err;
     }
 }
 
@@ -736,6 +820,16 @@ async function downloadRecursive(
         return;
     }
 
+    // The help shows `-o ./dir/` for a folder that does not exist yet. The
+    // containment check resolves the root's real path, so a missing root made
+    // every file fail as "path escapes the target folder" (bug report
+    // 2026-12-05, issue 8). The user named this folder; create it.
+    try {
+        mkdirSync(outDir, { recursive: true });
+    } catch (err) {
+        fatal(`Cannot create ${outDir}: ${(err as Error).message}`, EXIT.ERROR);
+    }
+
     let downloaded = 0;
     const failures: { file: string; error: string }[] = [];
     const CHUNK = 500; // download-manifest caps at 500 ids per request
@@ -762,10 +856,16 @@ async function downloadRecursive(
                 const exists = "already exists. Use --force to overwrite.";
                 if (!isForce && existsSync(full)) throw new Error(exists);
                 mkdirSync(dirname(full), { recursive: true });
-                const res = await fetch(u.url, { signal: AbortSignal.timeout(getLongTimeout(600_000)) });
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                // A fresh exclusive temp file, never one that is already there.
-                const tmp = await downloadToExclusiveTemp(res, full);
+                const stall = new StallTimer();
+                let tmp: string;
+                try {
+                    const res = await fetch(u.url, { signal: stall.signal });
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    // A fresh exclusive temp file, never one that is already there.
+                    tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
+                } finally {
+                    stall.clear();
+                }
                 // Re-check: the file may have appeared during the fetch.
                 if (!isForce && existsSync(full)) {
                     unlinkSync(tmp);
@@ -870,10 +970,18 @@ export async function download(args: string[], flags: Record<string, string>): P
         let originEtag: string | null = null;
         const totalSize = meta.size_bytes;
 
+        // Before the overwrite prompt (whose existsSync follows a link) and
+        // before any sink opens the path.
+        refuseSymlinkOutput(outputPath);
+
+        // Everything is written to the part file; the destination is only
+        // replaced once the download is complete and verified.
+        const partPath = partPathFor(outputPath);
+
         // Check for existing download state (resume)
         let state = loadState(outputPath);
         let resuming = false;
-        if (state && state.fileId === fileId && state.totalSize === totalSize && existsSync(outputPath)) {
+        if (state && state.fileId === fileId && state.totalSize === totalSize && isPlainFile(partPath)) {
             const completedBytes = state.segments.reduce((sum, s) => sum + s.bytesWritten, 0);
             if (completedBytes > 0 && completedBytes < totalSize) {
                 resuming = true;
@@ -909,8 +1017,8 @@ export async function download(args: string[], flags: Record<string, string>): P
         if (!useParallel) {
             // Small file - single connection, no Range needed
             debug("Single connection download");
-            const etag = await downloadSingleWithRefresh(presignedUrl, outputPath, makeBar, refreshUrl);
-            await finishDownload(outputPath, meta, isJson, 1, etag, verify);
+            const etag = await downloadSingleWithRefresh(presignedUrl, partPath, makeBar, refreshUrl);
+            await finishDownload(partPath, outputPath, meta, isJson, 1, etag, verify);
             return;
         }
 
@@ -939,8 +1047,8 @@ export async function download(args: string[], flags: Record<string, string>): P
         if (!probe.supported) {
             debug("Server does not support Range requests, falling back to single connection");
             // The probe consumed part of the object; start from a fresh URL
-            const etag = await downloadSingleWithRefresh(await refreshUrl(), outputPath, makeBar, refreshUrl);
-            await finishDownload(outputPath, meta, isJson, 1, etag, verify);
+            const etag = await downloadSingleWithRefresh(await refreshUrl(), partPath, makeBar, refreshUrl);
+            await finishDownload(partPath, outputPath, meta, isJson, 1, etag, verify);
             return;
         }
 
@@ -975,8 +1083,13 @@ export async function download(args: string[], flags: Record<string, string>): P
         // Account for already downloaded bytes in progress bar
         if (bar && alreadyDownloaded > 0) bar.update(alreadyDownloaded);
 
-        // Pre-allocate file
-        const fd = openSync(outputPath, resuming ? "r+" : "w");
+        // Pre-allocate the part file. A fresh one is created exclusively, so a
+        // file or symlink planted at the part name is never written through;
+        // a resume reopens only a regular file (checked above).
+        if (!resuming) {
+            try { unlinkSync(partPath); } catch { /* none there */ }
+        }
+        const fd = openSync(partPath, resuming ? "r+" : "wx");
         if (!resuming) ftruncateSync(fd, totalSize);
 
         // Save initial state
@@ -1014,7 +1127,7 @@ export async function download(args: string[], flags: Record<string, string>): P
                 bar?.clear();
                 closeFd();
                 removeState(outputPath);
-                try { unlinkSync(outputPath); } catch {}
+                try { unlinkSync(partPath); } catch {}
                 throw new Error(`${err.message} Nothing was saved; re-run to download the current version.`);
             }
             throw err;
@@ -1030,13 +1143,14 @@ export async function download(args: string[], flags: Record<string, string>): P
 
         // When the probe gave no ETag but the ranges did (and all agreed), that
         // is the ETag to verify against.
-        await finishDownload(outputPath, meta, isJson, effectiveConns, etagGuard.expected, verify);
+        await finishDownload(partPath, outputPath, meta, isJson, effectiveConns, etagGuard.expected, verify);
     } catch (err) {
         fatalError(err);
     }
 }
 
-async function finishDownload(
+export async function finishDownload(
+    partPath: string,
     outputPath: string,
     meta: { name: string; size_bytes: number },
     isJson: boolean,
@@ -1044,7 +1158,7 @@ async function finishDownload(
     etag: string | null,
     verify: boolean,
 ): Promise<void> {
-    const written = statSync(outputPath).size;
+    const written = statSync(partPath).size;
     debug(`File verified: ${written} bytes written`);
 
     if (written !== meta.size_bytes) {
@@ -1063,12 +1177,23 @@ async function finishDownload(
     // verified.
     let verified = false;
     if (verify) {
-        verified = await verifyIntegrity(outputPath, meta.size_bytes, etag);
+        try {
+            verified = await verifyIntegrity(partPath, meta.size_bytes, etag);
+        } catch (err) {
+            if (!(err instanceof IntegrityError)) throw err;
+            // Corrupt bytes are never kept, and never renamed into place: the
+            // file that was at the destination (if any) is left as it was.
+            try { unlinkSync(partPath); } catch {}
+            removeState(outputPath);
+            const kept = existsSync(outputPath) ? ` ${outputPath} was left unchanged.` : "";
+            fatal(`${err.message} The download was discarded.${kept}`);
+        }
     } else {
         debug("Content verification disabled via --no-verify");
     }
 
-    // Only now is the download provably complete
+    // Only now is the download provably complete: put it in place.
+    renameSync(partPath, outputPath);
     removeState(outputPath);
 
     if (isJson) {

@@ -12,7 +12,7 @@ import { ProgressBar, BatchProgress, type FileProgress, type ProgressFactory } f
 import { getLongTimeout } from "../runtime";
 import { Semaphore } from "../semaphore";
 import {
-    uploadMultipart, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar,
+    uploadMultipart, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, isUploadSidecarName,
     type ResumableInfo, type UploadedFile,
 } from "../multipart";
 import { printJson, fatal, fatalError, log, debug, EXIT } from "../output";
@@ -255,7 +255,8 @@ async function uploadSingleFile(
     const mime = file.type || "application/octet-stream";
 
     // Reuse an interrupted session for this exact file, if one is on disk
-    const resumed = loadUploadSession(filePath, size, client.apiBase);
+    const dest = { workspace_id: workspaceId, folder_id: folderId, file_id: versionOfFileId ?? null, file_name: name };
+    const resumed = loadUploadSession(filePath, size, client.apiBase, dest);
 
     let sessionId: string;
     let uploadUrl: string;
@@ -282,7 +283,7 @@ async function uploadSingleFile(
 
         // Record the session before sending bytes, so an interrupt mid-upload
         // is still resumable on the next run
-        if (resumable) saveUploadSession(filePath, makeSidecar(filePath, sessionId, size, resumable));
+        if (resumable) saveUploadSession(filePath, makeSidecar(filePath, sessionId, size, resumable, dest));
     }
 
     if (resumable) {
@@ -315,12 +316,16 @@ interface WalkResult {
     skipped: string[];
 }
 
-function walkDir(dir: string, out: WalkResult = { files: [], skipped: [] }): WalkResult {
+export function walkDir(dir: string, out: WalkResult = { files: [], skipped: [] }): WalkResult {
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
         const fullPath = join(dir, entry.name);
         if (entry.isDirectory()) {
             walkDir(fullPath, out);
+        } else if (entry.isFile() && isUploadSidecarName(entry.name)) {
+            // The CLI's own resume state for an interrupted upload, not
+            // content. Silent: listing it as "skipped" would only confuse.
+            continue;
         } else if (entry.isFile()) {
             out.files.push(fullPath);
         } else {

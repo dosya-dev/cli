@@ -106,6 +106,7 @@ describe("applyActions classifies a 403", () => {
             syncMode: "two-way", conflictStrategy: "last-write-wins", excludes: [], pollIntervalMs: 0,
         };
         const fakeRemote: any = {
+            async maxConcurrentUploads() { return null; },
             async deleteFile() { throw new AuthError("You don't have permission to delete files", 403); },
             async uploadVersion() { throw new NetworkError("offline"); },
         };

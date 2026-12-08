@@ -28,7 +28,7 @@ import {
     isSafeLocalRelPath, resolveWithinRoot, resolveRealWithinRoot, unsafeWindowsSegment,
     realRelPath, landsInExcluded, openExclusiveTemp,
 } from "../../src/sync/safe-path";
-import { compileExcludes, foldForMatch, DEFAULT_IGNORES, CASE_INSENSITIVE_FS } from "../../src/sync/config";
+import { compileExcludes, foldForMatch, DEFAULT_IGNORES } from "../../src/sync/config";
 import { applyActions } from "../../src/sync/executor";
 import type { SyncAction, SyncPair } from "../../src/sync/types";
 
@@ -215,15 +215,13 @@ describe("applyActions refuses downloads and moves that resolve into an excluded
         expect(existsSync(join(root, ".git", "hooks", "pre-commit"))).toBe(false);
     });
 
-    it("refuses a move-local onto a LONG S spelling of .dosyaignore where case folds", async () => {
+    it("refuses a move-local onto a LONG S spelling of .dosyaignore on every host", async () => {
+        // Protected names fold case on every platform since Strix F19: the
+        // filesystem under the root, not the OS, decides whether it aliases.
         const actions: SyncAction[] = [{ kind: "move-local", fromPath: "tracked.txt", toPath: ".do\u017Fyaignore", remoteId: "r1" }];
         const res = await applyActions(fakeRemote, pair, actions, [], undefined);
-        if (CASE_INSENSITIVE_FS) {
-            expect(res.applied).toBe(0);
-            expect(readFileSync(join(root, "tracked.txt"), "utf8")).toBe("TRACKED");
-        } else {
-            expect(res.applied).toBe(1);
-        }
+        expect(res.applied).toBe(0);
+        expect(readFileSync(join(root, "tracked.txt"), "utf8")).toBe("TRACKED");
     });
 
     it("still downloads and moves ordinary paths", async () => {

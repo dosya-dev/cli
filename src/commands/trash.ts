@@ -44,10 +44,51 @@ interface TrashFolder {
     total_size_bytes: number;
 }
 
-async function fetchTrash(client: DosyaClient, workspaceId: string): Promise<{ files: TrashFile[]; folders: TrashFolder[] }> {
-    const params = new URLSearchParams({ workspace_id: workspaceId, deleted: "1", per_page: "500" });
-    const data = await client.get<{ ok: boolean; files: TrashFile[]; folders?: TrashFolder[] }>(`/api/files?${params}`);
-    return { files: data.files ?? [], folders: data.folders ?? [] };
+/** Files per trash page; the listing caps per_page at this. */
+export const TRASH_PAGE_SIZE = 500;
+/** A ceiling on pages read, so a server that never stops paging cannot loop forever. */
+const MAX_TRASH_PAGES = 10_000;
+
+/**
+ * Every trashed file and folder, across all pages.
+ *
+ * Only the first page used to be read, so `trash empty` on a trash of 620
+ * files deleted 500, exited 0 and said nothing about the 120 left (bug report
+ * 2026-12-05, M5). The whole listing is read before anything is deleted:
+ * deleting while paging by OFFSET would shift later items onto pages already
+ * read and skip them.
+ */
+export async function fetchTrash(client: DosyaClient, workspaceId: string): Promise<{ files: TrashFile[]; folders: TrashFolder[] }> {
+    const files: TrashFile[] = [];
+    const seen = new Set<string>();
+    let folders: TrashFolder[] = [];
+    for (let page = 1; page <= MAX_TRASH_PAGES; page++) {
+        const params = new URLSearchParams({ workspace_id: workspaceId, deleted: "1", per_page: String(TRASH_PAGE_SIZE), page: String(page) });
+        const data = await client.get<{
+            ok: boolean;
+            files?: TrashFile[];
+            folders?: TrashFolder[];
+            pagination?: { page?: number; total_pages?: number };
+        }>(`/api/files?${params}`);
+        const batch = data.files ?? [];
+        // Folders are not paged; the first response carries them all.
+        if (page === 1) folders = data.folders ?? [];
+        let added = 0;
+        for (const f of batch) {
+            if (seen.has(f.id)) continue;
+            seen.add(f.id);
+            files.push(f);
+            added++;
+        }
+        const totalPages = data.pagination?.total_pages;
+        if (typeof totalPages === "number") {
+            if (page >= totalPages) break;
+        } else if (batch.length < TRASH_PAGE_SIZE) {
+            break; // an API without pagination info: a short page is the last
+        }
+        if (added === 0) break; // nothing new: the server is repeating itself
+    }
+    return { files, folders };
 }
 
 async function trashList(client: DosyaClient, workspaceId: string, flags: Record<string, string>): Promise<void> {
@@ -157,11 +198,22 @@ async function trashEmpty(client: DosyaClient, workspaceId: string, flags: Recor
         }
     }
 
+    // Say if anything is still there (a failure above, or an item trashed
+    // while this ran) instead of implying the trash is empty.
+    let remaining = 0;
+    try {
+        const left = await fetchTrash(client, workspaceId);
+        remaining = left.files.length + left.folders.length;
+    } catch {
+        // The purge itself already happened; an unreadable recount is not fatal.
+    }
+
     if (flags.json !== undefined) {
-        printJson({ ok: failures.length === 0, purged, failures });
+        printJson({ ok: failures.length === 0, purged, remaining, failures });
     } else {
         for (const f of failures) console.error(`Failed: ${f.target}: ${f.error}`);
         log(`Permanently deleted ${purged} item${purged === 1 ? "" : "s"}.`);
+        if (remaining > 0) log(`${remaining} item${remaining === 1 ? "" : "s"} still in the trash.`);
     }
     if (failures.length > 0) process.exit(EXIT.ERROR);
 }

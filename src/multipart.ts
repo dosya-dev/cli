@@ -52,16 +52,55 @@ interface CompleteResponse {
     file: UploadedFile;
 }
 
+/**
+ * Where an upload is going. A session is opened FOR a destination - the
+ * server fixed the workspace, folder, name and (for a version) the file id
+ * when it was created - so resuming it uploads there, whatever the current
+ * command asked for. An interrupted upload to folder D, re-run with
+ * `--folder E`, used to complete into D and report success (bug report
+ * 2026-12-05, issue 7).
+ */
+export interface UploadDestination {
+    workspace_id: string;
+    folder_id: string | null;
+    /** Set when the upload records a new version of this file. */
+    file_id: string | null;
+    file_name: string;
+}
+
 /** Sidecar recording an in-progress session so a later run can resume it. */
 interface UploadSidecar {
     session_id: string;
     file_size: number;
     mtime_ms: number;
     resumable: ResumableInfo;
+    /** Absent in sidecars written before 2026-12-05; those are never resumed. */
+    dest?: UploadDestination;
 }
 
+/** Suffix of the CLI's resume sidecar, written next to the file being uploaded. */
+export const UPLOAD_SIDECAR_SUFFIX = ".dosya-upload";
+
 function sidecarPath(filePath: string): string {
-    return `${filePath}.dosya-upload`;
+    return `${filePath}${UPLOAD_SIDECAR_SUFFIX}`;
+}
+
+/**
+ * True for the CLI's own resume files: `<name>.dosya-upload` and the
+ * `<name>.dosya-upload.<pid>.tmp` it writes on the way. They hold a session
+ * id and resume paths, are never user data, and must not be uploaded by a
+ * folder upload (bug report 2026-12-05, issue 10).
+ */
+export function isUploadSidecarName(name: string): boolean {
+    return name.endsWith(UPLOAD_SIDECAR_SUFFIX) || /\.dosya-upload\.\d+\.tmp$/.test(name);
+}
+
+function sameDestination(a: UploadDestination | undefined, b: UploadDestination): boolean {
+    return !!a
+        && a.workspace_id === b.workspace_id
+        && (a.folder_id ?? null) === (b.folder_id ?? null)
+        && (a.file_id ?? null) === (b.file_id ?? null)
+        && a.file_name === b.file_name;
 }
 
 /**
@@ -95,7 +134,7 @@ function sameOriginUrl(url: string, apiBase: string): boolean {
  * the attacker. The server only ever issues relative `/api/upload/...` URLs, so
  * anything off-origin is forged and the whole sidecar is refused.
  */
-export function loadUploadSession(filePath: string, size: number, apiBase: string): UploadSidecar | null {
+export function loadUploadSession(filePath: string, size: number, apiBase: string, dest: UploadDestination): UploadSidecar | null {
     const p = sidecarPath(filePath);
     if (!existsSync(p)) return null;
 
@@ -105,6 +144,12 @@ export function loadUploadSession(filePath: string, size: number, apiBase: strin
         if (sidecar.file_size !== size || sidecar.mtime_ms !== Math.floor(stat.mtimeMs)) {
             debug(`Ignoring stale upload sidecar for ${filePath} (file changed)`);
             removeUploadSession(filePath);
+            return null;
+        }
+        if (!sameDestination(sidecar.dest, dest)) {
+            // Not discarded: the session still belongs to the other
+            // destination. Saving the new session replaces it.
+            debug(`Ignoring upload sidecar for ${filePath}: it resumes an upload to a different destination`);
             return null;
         }
         const r = sidecar.resumable;
@@ -123,7 +168,8 @@ export function loadUploadSession(filePath: string, size: number, apiBase: strin
 export function saveUploadSession(filePath: string, sidecar: UploadSidecar): void {
     const tmp = `${sidecarPath(filePath)}.${process.pid}.tmp`;
     try {
-        writeFileSync(tmp, JSON.stringify(sidecar));
+        // Owner-only, like the config file: it names a live upload session.
+        writeFileSync(tmp, JSON.stringify(sidecar), { mode: 0o600 });
         renameSync(tmp, sidecarPath(filePath));
     } catch (err) {
         try { unlinkSync(tmp); } catch { /* nothing to clean up */ }
@@ -135,12 +181,13 @@ export function removeUploadSession(filePath: string): void {
     try { unlinkSync(sidecarPath(filePath)); } catch {}
 }
 
-export function makeSidecar(filePath: string, sessionId: string, size: number, resumable: ResumableInfo): UploadSidecar {
+export function makeSidecar(filePath: string, sessionId: string, size: number, resumable: ResumableInfo, dest: UploadDestination): UploadSidecar {
     return {
         session_id: sessionId,
         file_size: size,
         mtime_ms: Math.floor(statSync(filePath).mtimeMs),
         resumable,
+        dest,
     };
 }
 

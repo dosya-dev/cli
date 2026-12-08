@@ -9,7 +9,7 @@ import { confirm } from "../prompt";
 import { Resolver } from "../resolver";
 import { pairId, loadSyncConfig, saveSyncConfig, syncDir } from "../sync/config";
 import { loadState, removeState } from "../sync/state";
-import { runCycle } from "../sync/engine";
+import { runCycle, describeHeldBack } from "../sync/engine";
 import { makeSyncReporter } from "../sync/progress";
 import { watchPair } from "../sync/watch";
 import type { SyncPair, SyncMode, ConflictStrategy, SyncAction } from "../sync/types";
@@ -80,7 +80,7 @@ Usage:
   dosya sync add <local-dir> <ws_id:remote/path> [flags]   Create a sync pair
   dosya sync list                                          List sync pairs
   dosya sync status [pair-id]                              Show pair status
-  dosya sync run [pair-id] [--dry-run]                     Sync once
+  dosya sync run [pair-id] [--dry-run] [--allow-deletes]   Sync once
   dosya sync watch [pair-id] [--daemon]                    Sync continuously (--daemon = background)
   dosya sync stop                                          Stop the background watcher
   dosya sync remove <pair-id> [--force]                    Remove a pair
@@ -91,6 +91,14 @@ Add flags:
   --exclude <glob>    Ignore matching paths (repeatable)
   --one-file-system   Stay on the root's filesystem - skip mounts and pseudo-fs
                       (/proc, /sys, /dev, other disks). Use for whole-disk backups.
+
+Run flags:
+  --dry-run           Show the plan without changing anything
+  --allow-deletes     Apply deletions the safety check held back. When a run
+                      would delete more than half of the tracked files, those
+                      deletions are held and reported instead; they stay
+                      pending until you confirm them with this flag or bring
+                      the files back.
 
 A .dosyaignore file at the sync root (one glob per line) is also honoured.
 With --conflict keep-both, a conflicting local file is preserved as
@@ -234,21 +242,30 @@ async function syncRun(rest: string[], flags: Record<string, string>): Promise<v
             const reporter = !dryRun && flags.json === undefined ? makeSyncReporter(p.id) : undefined;
             // An explicit run re-attempts what an earlier cycle was refused
             // with a 403; the watcher never does (see sync/permanent.ts).
-            const res = await runCycle(client, p, dryRun, reporter, { retryPermanent: true });
+            const res = await runCycle(client, p, dryRun, reporter, {
+                retryPermanent: true,
+                allowMassDelete: flags["allow-deletes"] !== undefined,
+            });
             progressEnd(); // close the in-place line before printing the summary
+            // Held deletions are pending work, not a clean no-op: say so.
+            const held = describeHeldBack(res.heldBack);
+            if (held && flags.json === undefined) console.error(`[${p.id}] ${held}`);
+            const heldJson = res.heldBack.count > 0
+                ? { held_back: { count: res.heldBack.count, reason: res.heldBack.reason, paths: res.heldBack.actions.map(a => a.relPath) } }
+                : {};
             if (dryRun) {
                 if (flags.json === undefined) {
                     log(`[${p.id}] plan: ${res.plan.length} action(s)`);
                     for (const a of res.plan) log(`  ${a.kind}  ${describeAction(a)}`);
                 }
-                summary.push({ pair: p.id, plan: res.plan });
+                summary.push({ pair: p.id, plan: res.plan, ...heldJson });
             } else {
                 if (flags.json === undefined) {
                     log(`[${p.id}] applied ${res.applied}, ${res.conflicts} conflict(s), ${res.failures.length} failure(s)`);
                     for (const f of res.failures) console.error(`  failed: ${f.action}: ${f.error}`);
                 }
                 if (res.failures.length > 0) anyFail = true;
-                summary.push({ pair: p.id, applied: res.applied, conflicts: res.conflicts, failures: res.failures });
+                summary.push({ pair: p.id, applied: res.applied, conflicts: res.conflicts, failures: res.failures, ...heldJson });
             }
         }
     } catch (err) {

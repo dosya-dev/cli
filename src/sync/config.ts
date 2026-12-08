@@ -1,5 +1,6 @@
 import { join } from "path";
-import { mkdirSync, existsSync, writeFileSync, renameSync, unlinkSync, readFileSync } from "fs";
+import { mkdirSync, existsSync, writeFileSync, renameSync, unlinkSync, readFileSync, readdirSync, lstatSync, rmSync } from "fs";
+import { randomBytes } from "crypto";
 import { getConfigDir } from "../config";
 import type { SyncConfig, SyncPair } from "./types";
 
@@ -10,8 +11,11 @@ export const DEFAULT_IGNORES = [
     "Thumbs.db",
     ".dosyaignore",
     "*.dosya-upload",
+    "*.dosya-upload.*.tmp",
     "*.dosya-download",
+    "*.dosya-download.*.tmp",
     "*.dosya-partial",
+    "*.dosya-part",
 ];
 
 /**
@@ -151,11 +155,125 @@ export function compileExcludes(
     };
 }
 
+/** Swap the case of every letter in a name ("aB" -> "Ab"); null when it has none. */
+function swapCase(name: string): string | null {
+    let out = "";
+    for (const ch of name) {
+        const up = ch.toUpperCase();
+        out += up === ch ? ch.toLowerCase() : up;
+    }
+    return out === name ? null : out;
+}
+
+/** Per sync root: whether the filesystem holding it folds case. */
+const probedCaseInsensitive = new Map<string, boolean>();
+
+/**
+ * Whether the filesystem that holds `root` folds case, asked of that
+ * filesystem rather than inferred from the OS (Strix pentest 2026-12-01,
+ * F19): an exFAT/FAT32 stick, ntfs-3g, CIFS or 9p mount on Linux folds case
+ * while `process.platform` says it does not, and a case-sensitive matcher
+ * there let a remote `.GIT/hooks/pre-commit` land in the real `.git`.
+ *
+ * Reads first: an existing entry whose case-swapped spelling is not itself
+ * listed but still resolves means the lookup folded. An empty root gets a
+ * throwaway probe file. Cached per root; falls back to the platform default
+ * only when neither probe is possible.
+ */
+export function probeCaseInsensitive(root: string, fallback: boolean = CASE_INSENSITIVE_FS): boolean {
+    const cached = probedCaseInsensitive.get(root);
+    if (cached !== undefined) return cached;
+    let answer: boolean | null = null;
+    try {
+        const names = readdirSync(root);
+        const listed = new Set(names);
+        for (const name of names) {
+            const swapped = swapCase(name);
+            if (swapped === null || listed.has(swapped)) continue;
+            try {
+                lstatSync(join(root, swapped));
+                answer = true;
+            } catch {
+                answer = false;
+            }
+            break;
+        }
+        if (answer === null) {
+            const probe = `.dosya-case-probe-${randomBytes(4).toString("hex")}-a`;
+            const probePath = join(root, probe);
+            try {
+                writeFileSync(probePath, "", { flag: "wx", mode: 0o600 });
+                try {
+                    lstatSync(join(root, probe.toUpperCase()));
+                    answer = true;
+                } catch {
+                    answer = false;
+                }
+            } finally {
+                try { rmSync(probePath, { force: true }); } catch { /* best effort */ }
+            }
+        }
+    } catch {
+        answer = null;
+    }
+    const result = answer ?? fallback;
+    probedCaseInsensitive.set(root, result);
+    return result;
+}
+
+/** Forget cached probes (tests). */
+export function resetCaseProbeCache(): void {
+    probedCaseInsensitive.clear();
+}
+
+/**
+ * The names the engine guarantees never to touch, matched the same way on
+ * every host and every filesystem: NFC, full Unicode case folding, a Win32
+ * `:stream` suffix and trailing dots/spaces dropped (FAT and NTFS drop them
+ * wherever they are mounted), and the 8.3 short-name shape of each (`GIT~1`,
+ * `DOSYAI~1`). Over-matching only means a remote name like `.GIT` is not
+ * synced, which is the safe side for a protected name (F19).
+ */
+const protectedMatcher = compileExcludes(DEFAULT_IGNORES, true, "win32");
+
+/** The 8.3 stem a FAT/NTFS volume would give a long name: up to 6 letters of the name without dots or spaces. */
+function shortNameStem(name: string): string {
+    return name.replace(/[. ]/g, "").slice(0, 6).toLowerCase();
+}
+
+const PROTECTED_SHORT_STEMS = DEFAULT_IGNORES
+    .filter(g => !g.includes("*") && !g.includes("?"))
+    .map(shortNameStem)
+    .filter(stem => stem.length > 0);
+
+/** Whether one path segment is an 8.3 short-name alias of a protected name. */
+function isProtectedShortName(seg: string): boolean {
+    const m = /^([^~]{1,6})~\d+(\.[^.]{0,3})?$/.exec(seg.normalize("NFC").toLowerCase().replace(/[. ]+$/, ""));
+    return m !== null && PROTECTED_SHORT_STEMS.some(stem => stem.startsWith(m[1]) || m[1] === stem);
+}
+
+/** True when any segment of `relPath` is (an alias of) a protected name. */
+export function isProtectedPath(relPath: string): boolean {
+    if (protectedMatcher(relPath)) return true;
+    return relPath.split("/").some(isProtectedShortName);
+}
+
 /**
  * The full exclude predicate for a pair: built-in ignores, the pair's own
  * excludes, and the root's `.dosyaignore`. The planner and the executor's
  * last-moment checks must agree on this, so both build it here.
+ *
+ * The built-in names go through isProtectedPath (case-, Unicode- and
+ * alias-insensitive everywhere). The user's excludes fold case when the
+ * filesystem holding the root does (probeCaseInsensitive, not the OS), and
+ * then also ignore Win32 alias suffixes, since such a volume may be FAT.
  */
 export function pairExcludes(pair: Pick<SyncPair, "local" | "excludes">): (relPath: string) => boolean {
-    return compileExcludes([...DEFAULT_IGNORES, ...pair.excludes, ...loadDosyaIgnore(pair.local)]);
+    const caseInsensitive = CASE_INSENSITIVE_FS || probeCaseInsensitive(pair.local);
+    const user = compileExcludes(
+        [...pair.excludes, ...loadDosyaIgnore(pair.local)],
+        caseInsensitive,
+        caseInsensitive ? "win32" : process.platform,
+    );
+    return (relPath: string): boolean => isProtectedPath(relPath) || user(relPath);
 }

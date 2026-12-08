@@ -19,6 +19,8 @@ export interface ReconcileInput {
      * and overwrites the ignored local file the user told sync to leave alone.
      */
     isExcluded?: (relPath: string) => boolean;
+    /** Lift the mass-delete hold (never the incomplete-scan holds). */
+    allowMassDelete?: boolean;
 }
 
 function remoteChanged(r: RemoteFile, rec: SyncFileRecord): boolean {
@@ -53,6 +55,53 @@ function resolveBothChanged(
         : { kind: "upload-update", relPath: path, localPath: path, folderId: null, remoteId };
 }
 
+/**
+ * A tracked file the server renamed or moved, still at its old local path.
+ *
+ * The rename alone used to be the whole plan: the local file moved and the
+ * next state record took the new remote metadata as "in sync". A new version
+ * uploaded on the server, or an edit made locally, in the same window was
+ * silently absorbed: the two sides differed while every later run reported
+ * nothing to do (bug report 2026-12-05, issues 5 and 6).
+ *
+ * The content step is planned against the OLD local path and the NEW remote
+ * path. The executor runs transfers before local moves, so a download lands
+ * on the file before it moves, and an upload reads it before it moves; the
+ * upload's name and folder come from `relPath`, which is the renamed one. A
+ * keep-both conflict instead keeps the local edit as a conflicted copy at
+ * the old path and pulls the server's version to the new path, so no move is
+ * needed at all.
+ */
+function planRenamed(
+    oldPath: string,
+    remoteId: string,
+    remote: RemoteFile,
+    local: LocalEntry,
+    rec: SyncFileRecord,
+    mode: SyncMode,
+    strategy: ConflictStrategy,
+): SyncAction[] {
+    const newPath = remote.relPath;
+    const move: SyncAction = { kind: "move-local", fromPath: oldPath, toPath: newPath, remoteId };
+    const rC = remoteChanged(remote, rec);
+    const lC = localChanged(local, rec);
+    if (!rC && !lC) return [move];
+
+    let content: SyncAction;
+    if (rC && lC) {
+        content = resolveBothChanged(newPath, remoteId, remote, local, mode, strategy);
+    } else if (rC) {
+        content = { kind: "download-update", relPath: newPath, remoteId, localPath: newPath, size: remote.size };
+    } else {
+        content = { kind: "upload-update", relPath: newPath, localPath: newPath, folderId: null, remoteId };
+    }
+    if (content.kind === "conflict") return [{ ...content, localPath: oldPath }];
+    if (content.kind === "download-update" || content.kind === "upload-update") {
+        return [{ ...content, localPath: oldPath }, move];
+    }
+    return [content, move];
+}
+
 function allowedInMode(kind: SyncAction["kind"], mode: SyncMode): boolean {
     const isDownload = kind === "download-new" || kind === "download-update" || kind === "move-local";
     const isUpload = kind === "upload-new" || kind === "upload-update";
@@ -73,6 +122,27 @@ function allowedInMode(kind: SyncAction["kind"], mode: SyncMode): boolean {
  * Pure - no I/O. Emits the actions the executor should apply.
  */
 export function reconcile(input: ReconcileInput): SyncAction[] {
+    return reconcilePlan(input).actions;
+}
+
+/** Why the safety valve held deletions back (see ReconcilePlan.heldBack). */
+export type HoldReason = "local-incomplete" | "remote-incomplete" | "mass-delete";
+
+export interface ReconcilePlan {
+    actions: SyncAction[];
+    /**
+     * Deletions the safety valve withheld this cycle. They are NOT decisions
+     * to keep the file: the engine must carry their state records forward so
+     * the same deletions are planned (and held) again next cycle. Dropping
+     * the records instead made the surviving copy look new, and the next run
+     * re-uploaded or re-downloaded everything the user had just deleted
+     * (bug report 2026-12-05, issues 3 and 4).
+     */
+    heldBack: Extract<SyncAction, { kind: "delete-local" | "delete-remote" }>[];
+    holdReason: HoldReason | null;
+}
+
+export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
     const { state, mode, conflictStrategy } = input;
 
     const localFiles = new Map<string, LocalEntry>();
@@ -98,7 +168,7 @@ export function reconcile(input: ReconcileInput): SyncAction[] {
         if (remote && remote.relPath !== oldPath) {
             const localAtOld = localFiles.get(oldPath);
             if (localAtOld && !localFiles.has(remote.relPath)) {
-                actions.push({ kind: "move-local", fromPath: oldPath, toPath: remote.relPath, remoteId });
+                actions.push(...planRenamed(oldPath, remoteId, remote, localAtOld, rec, mode, conflictStrategy));
             } else if (!localAtOld && !localFiles.has(remote.relPath)) {
                 // local gone entirely - pull it back at the new path
                 actions.push({ kind: "download-new", relPath: remote.relPath, remoteId, localPath: remote.relPath, size: remote.size });
@@ -171,11 +241,19 @@ export function reconcile(input: ReconcileInput): SyncAction[] {
 
     // 5) Deletion safety valve - never let a transient read failure or a
     //    suspicious mass-delete wipe a side.
-    const deleteCount = gated.filter(a => a.kind === "delete-local" || a.kind === "delete-remote").length;
+    const deletes = gated.filter((a): a is ReconcilePlan["heldBack"][number] => a.kind === "delete-local" || a.kind === "delete-remote");
     const storedCount = Object.keys(state.files).length;
-    const massDelete = storedCount > 10 && deleteCount > 5 && deleteCount > storedCount * 0.5;
-    if (input.localIncomplete || input.remoteIncomplete || massDelete) {
-        return gated.filter(a => a.kind !== "delete-local" && a.kind !== "delete-remote");
+    const massDelete = !input.allowMassDelete && storedCount > 10 && deletes.length > 5 && deletes.length > storedCount * 0.5;
+    const holdReason: HoldReason | null = input.localIncomplete ? "local-incomplete"
+        : input.remoteIncomplete ? "remote-incomplete"
+        : massDelete ? "mass-delete"
+        : null;
+    if (holdReason && deletes.length > 0) {
+        return {
+            actions: gated.filter(a => a.kind !== "delete-local" && a.kind !== "delete-remote"),
+            heldBack: deletes,
+            holdReason,
+        };
     }
-    return gated;
+    return { actions: gated, heldBack: [], holdReason: null };
 }

@@ -4,11 +4,26 @@ import { pairExcludes } from "./config";
 import { loadState, saveState } from "./state";
 import { scanLocal, type ScanResult } from "./scan";
 import { SyncRemote, buildRemotePaths } from "./remote";
-import { reconcile } from "./reconcile";
+import { reconcilePlan, type HoldReason, type ReconcilePlan } from "./reconcile";
 import { applyActions, type SyncResults } from "./executor";
 import { recordPermanentFailures, suppressPermanentFailures } from "./permanent";
 import { debug } from "../output";
 import type { SyncPair, SyncPairState, SyncFileRecord, RemoteFile, SyncAction, SyncProgressFn, PermanentFailure } from "./types";
+
+/**
+ * Keep the records of deletions the safety valve held back. Neither state
+ * builder can rebuild them - a held delete-local has no remote file and a held
+ * delete-remote has no local one - and a dropped record turns the survivor
+ * into an untracked file that the next run copies back to the side it was
+ * deleted from. Carried forward, the same deletion is planned (and held, or
+ * applied once confirmed) again. See ReconcilePlan.heldBack.
+ */
+function carryHeldBack(files: Record<string, SyncFileRecord>, prev: SyncPairState, held: ReconcilePlan["heldBack"]): void {
+    for (const a of held) {
+        const old = prev.files[a.remoteId];
+        if (old && !files[a.remoteId]) files[a.remoteId] = old;
+    }
+}
 
 /**
  * Rebuild the "last synced" snapshot from the post-cycle local + remote state:
@@ -124,6 +139,23 @@ function buildStateFromResults(
         files[id] = old;
     }
 
+    // A tracked file whose upload failed although its remote record is not in
+    // this snapshot (a stale listing, a refused commit, a same-name file the
+    // server already holds). Same reasoning as the withheld ids above: keep
+    // the old record so the file stays tracked. Dropping it is what let a
+    // later run, once the listing caught up, see "unchanged locally, gone on
+    // the server" and delete the edited local copy (bug report 2026-12-05,
+    // issue 2). With the record kept, the next run compares it against the
+    // real server file and uploads the edit as a new version.
+    for (const id of res.failedRemoteIds) {
+        if (remoteById.has(id) || files[id]) continue;
+        const old = prev.files[id];
+        if (!old) continue;
+        const l = scan.entries.get(old.localPath);
+        if (!l || l.isDir) continue;
+        files[id] = old;
+    }
+
     for (const u of res.uploadedNew) {
         const l = scan.entries.get(u.relPath);
         if (!l || l.isDir) continue;
@@ -142,6 +174,12 @@ export interface CycleResult {
     applied: number;
     conflicts: number;
     failures: { action: string; error: string }[];
+    /**
+     * Deletions the safety valve withheld this cycle, and why. They stay
+     * pending (their state records are kept) - the caller should say so, not
+     * report the run as a clean no-op.
+     */
+    heldBack: { count: number; reason: HoldReason | null; actions: ReconcilePlan["heldBack"] };
 }
 
 export interface CycleOptions {
@@ -152,6 +190,35 @@ export interface CycleOptions {
      * then left alone until it changes locally. See ./permanent.ts.
      */
     retryPermanent?: boolean;
+    /**
+     * Apply deletions the mass-delete guard would hold back. `dosya sync run
+     * --allow-deletes` sets it after the user has seen the warning. Never
+     * lifts the hold for an incomplete scan or listing: those deletions are
+     * not known to be real.
+     */
+    allowMassDelete?: boolean;
+}
+
+/**
+ * One line telling the user that deletions were held back and how to proceed,
+ * or null when nothing was held.
+ */
+export function describeHeldBack(held: CycleResult["heldBack"]): string | null {
+    if (held.count === 0) return null;
+    const n = `${held.count} deletion${held.count === 1 ? "" : "s"}`;
+    switch (held.reason) {
+        case "mass-delete":
+            return `held back ${n}: this run would delete more than half of the tracked files. `
+                + `Nothing was deleted and the files will not be copied back. `
+                + `Run 'dosya sync run --allow-deletes' to apply them, or restore the files.`;
+        case "local-incomplete":
+            return `held back ${n}: a local folder could not be read, so missing files may not really be gone. `
+                + `They stay pending until the whole folder can be read.`;
+        case "remote-incomplete":
+            return `held back ${n}: the server listing was incomplete. They stay pending until the next complete listing.`;
+        default:
+            return `held back ${n}.`;
+    }
 }
 
 /** One full reconcile+apply cycle for a pair. `dryRun` plans without transferring. */
@@ -172,7 +239,7 @@ export async function runCycle(
     const remoteById = buildRemotePaths(snap.files, snap.folders, pair.remoteFolderId);
     const state = loadState(pair.id);
 
-    const planned = reconcile({
+    const plan = reconcilePlan({
         local: scan.entries,
         remote: remoteById,
         state,
@@ -181,7 +248,13 @@ export async function runCycle(
         localIncomplete: scan.incomplete,
         remoteIncomplete: snap.truncated,
         isExcluded,
+        allowMassDelete: opts.allowMassDelete === true,
     });
+    const planned = plan.actions;
+    const heldBack = { count: plan.heldBack.length, reason: plan.holdReason, actions: plan.heldBack };
+    if (plan.heldBack.length > 0) {
+        debug(`sync: held back ${plan.heldBack.length} deletion(s) (${plan.holdReason})`);
+    }
 
     // Leave out what the server already refused with a 403 for an unchanged
     // file - the reconciler plans it again every cycle, and without this the
@@ -193,7 +266,7 @@ export async function runCycle(
     }
 
     if (dryRun) {
-        return { plan: actions, applied: 0, conflicts: actions.filter(a => a.kind === "conflict").length, failures: [] };
+        return { plan: actions, applied: 0, conflicts: actions.filter(a => a.kind === "conflict").length, failures: [], heldBack };
     }
 
     // No actions → local and remote already agree. Persist state from the scan
@@ -201,8 +274,10 @@ export async function runCycle(
     // entirely - this is the common steady-state (e.g. a cron re-run of an
     // unchanged tree), where re-fetching a full paginated snapshot is pure waste.
     if (actions.length === 0) {
-        saveState(buildState(pair.id, scan, remoteById, gate.permanent));
-        return { plan: actions, applied: 0, conflicts: 0, failures: [] };
+        const next = buildState(pair.id, scan, remoteById, gate.permanent);
+        carryHeldBack(next.files, state, plan.heldBack);
+        saveState(next);
+        return { plan: actions, applied: 0, conflicts: 0, failures: [], heldBack };
     }
 
     onProgress?.({
@@ -224,6 +299,7 @@ export async function runCycle(
     // no second snapshot. See buildStateFromResults.
     const built = buildStateFromResults(pair.id, scan, remoteById, state, result.results, permanent);
     if (built) {
+        carryHeldBack(built.files, state, plan.heldBack);
         saveState(built);
     } else {
         // The server didn't return result timestamps (older API during rollout)
@@ -232,8 +308,10 @@ export async function runCycle(
         const scan2 = await scanLocal(pair.local, isExcluded, { oneFileSystem: pair.oneFileSystem });
         const snap2 = await remote.snapshot(pair.remoteFolderId);
         const remoteById2 = buildRemotePaths(snap2.files, snap2.folders, pair.remoteFolderId);
-        saveState(buildState(pair.id, scan2, remoteById2, permanent));
+        const next = buildState(pair.id, scan2, remoteById2, permanent);
+        carryHeldBack(next.files, state, plan.heldBack);
+        saveState(next);
     }
 
-    return { plan: actions, applied: result.applied, conflicts: result.conflicts, failures: result.failures };
+    return { plan: actions, applied: result.applied, conflicts: result.conflicts, failures: result.failures, heldBack };
 }

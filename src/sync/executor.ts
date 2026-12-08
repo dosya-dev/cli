@@ -1,7 +1,6 @@
 import { join, dirname, basename } from "path";
 import { mkdirSync, renameSync, rmSync, existsSync, lstatSync } from "fs";
 import { stat } from "fs/promises";
-import { getLongTimeout } from "../runtime";
 import { loadConfig } from "../config";
 import { debug } from "../output";
 import { SyncRemote, remoteFolderPaths, DEFAULT_SYNC_PARALLEL, UPLOAD_STREAM_THRESHOLD, type UploadItem } from "./remote";
@@ -10,8 +9,19 @@ import { pairExcludes } from "./config";
 import { isPermanentSyncError, PERMANENT_HINT, type RefusedAction } from "./permanent";
 import { DELTA_MAX_BYTES } from "./chunker";
 import { Semaphore } from "../semaphore";
+import { StallTimer } from "../stall";
 import type { SyncAction, SyncPair, SyncProgressFn } from "./types";
 import type { FolderNode } from "../resolver";
+
+/**
+ * Clamp a transfer count to the workspace's open-session cap. 0 and null mean
+ * no cap (0 is the server's own "unlimited", null an API that does not report
+ * it), matching `clampToWorkspaceLimit` in the upload command.
+ */
+export function clampToSessionCap(requested: number, cap: number | null | undefined): number {
+    if (cap === null || cap === undefined || !Number.isFinite(cap) || cap <= 0) return requested;
+    return Math.max(1, Math.min(requested, Math.floor(cap)));
+}
 
 /** Parse the `sync_parallel` config value, clamped to a sane 1–16. */
 function resolveParallel(raw: string | undefined): number {
@@ -229,6 +239,17 @@ export async function applyActions(
     // crawl on a big push/pull; this is the single biggest throughput lever.
     const parallel = resolveParallel(cfg?.sync_parallel);
     const sem = new Semaphore(parallel);
+    // Every large new file and every changed file opens an upload SESSION,
+    // and the workspace caps how many one member may hold open at once. The
+    // default of 8 parallel transfers against a cap of 5 failed 8 of 20
+    // changed files with "You have 5 uploads in progress" (bug report
+    // 2026-12-05, issue 9). Sessions get their own pool, clamped to the cap;
+    // presigned batch PUTs and downloads open no session and keep `parallel`.
+    const hasSessionUploads = actions.some(a => a.kind === "upload-update" || a.kind === "upload-new");
+    const sessionCap = hasSessionUploads ? await remote.maxConcurrentUploads() : null;
+    const sessionParallel = clampToSessionCap(parallel, sessionCap);
+    if (sessionParallel < parallel) debug(`sync: ${sessionParallel} concurrent upload session(s): the workspace allows ${sessionCap}`);
+    const sessionSem = new Semaphore(sessionParallel);
 
     // Running totals for progress. Uploads = new files + changed-file versions;
     // downloads = new/updated pulls + keep-both conflict pulls. Byte totals feed
@@ -340,6 +361,18 @@ export async function applyActions(
     const smallNew = uploadItems.filter(i => i.size <= UPLOAD_STREAM_THRESHOLD);
     const largeNew = uploadItems.filter(i => i.size > UPLOAD_STREAM_THRESHOLD);
 
+    // The tracked id behind each new upload, when it has one: a file whose
+    // remote record vanished from the listing. Its failure must keep the
+    // record (results.failedRemoteIds), or the next run deletes the local
+    // copy as "deleted on the server". See buildStateFromResults.
+    const trackedIdByRel = new Map<string, string>();
+    for (const a of actions) if (a.kind === "upload-new" && a.remoteId) trackedIdByRel.set(a.relPath, a.remoteId);
+    const failNew = (relPath: string, err: Error) => {
+        const id = trackedIdByRel.get(relPath);
+        if (id) results.failedRemoteIds.push(id);
+        fail("upload-new", relPath, err);
+    };
+
     if (smallNew.length > 0) {
         try {
             // Each PUT bumps the running upload count + bytes so a big first push
@@ -349,7 +382,19 @@ export async function applyActions(
             const r = await remote.uploadNew(smallNew, {
                 concurrency: parallel,
                 onProgress: (done, bytes) => { upDone = done; upBytes += bytes; reportUp(); },
-                onError: (name, err) => failures.push({ action: `upload-new ${name}`, error: err.message }),
+                onError: (relPath, err) => failNew(relPath, err),
+                // The server already holds a file of this name and size here.
+                // For a brand-new local file that is a match, and the next run
+                // pairs the two. For a tracked file it means the listing this
+                // run planned from did not show the server copy, so nothing
+                // was uploaded: say so instead of reporting a clean run.
+                onSkip: (relPath) => {
+                    if (trackedIdByRel.has(relPath)) {
+                        failNew(relPath, new Error("not uploaded: the server already has a file with this name and size here. It is compared again on the next run."));
+                    } else {
+                        debug(`sync: ${relPath} already on the server with the same name and size; skipped`);
+                    }
+                },
             });
             applied += r.committed;
             results.uploadedNew.push(...r.files);
@@ -358,14 +403,18 @@ export async function applyActions(
             // A refused manifest refuses every file in it (the role may not
             // upload here at all), so each path is recorded, not just the batch.
             if (isPermanentSyncError(err)) {
-                for (const item of smallNew) fail("upload-new", item.relPath, err);
+                for (const item of smallNew) failNew(item.relPath, err as Error);
             } else {
+                for (const item of smallNew) {
+                    const id = trackedIdByRel.get(item.relPath);
+                    if (id) results.failedRemoteIds.push(id);
+                }
                 failures.push({ action: "upload-new batch", error: (err as Error).message });
             }
         }
     }
     // Large new files: stream each via upload/init, bounded by the same pool.
-    await Promise.all(largeNew.map(item => sem.run(async () => {
+    await Promise.all(largeNew.map(item => sessionSem.run(async () => {
         try {
             const mime = Bun.file(item.localPath).type || "application/octet-stream";
             const up = await remote.uploadViaInit(item.localPath, item.name, item.size, mime, item.folderId, null);
@@ -373,7 +422,7 @@ export async function applyActions(
             applied++;
             upDone++; upBytes += item.size; reportUp();
         } catch (err) {
-            fail("upload-new", item.relPath, err);
+            failNew(item.relPath, err as Error);
         }
     })));
 
@@ -394,7 +443,7 @@ export async function applyActions(
             fail("upload-update", a.relPath, err);
         }
     }
-    await Promise.all(updates.map(u => sem.run(async () => {
+    await Promise.all(updates.map(u => sessionSem.run(async () => {
         try {
             const up = (deltaEnabled && u.size > 0 && u.size <= DELTA_MAX_BYTES)
                 ? await remote.uploadDelta(u.full, u.name, u.size, u.mime, u.remoteId, u.folderId)
@@ -441,17 +490,20 @@ export async function applyActions(
                     return;
                 }
                 let tmp: string | null = null;
+                // Abort only a transfer that stopped, never a slow one (see ../stall.ts).
+                const stall = new StallTimer();
                 try {
                     const u = byId.get(a.remoteId);
                     if (!u) throw new Error("no download url returned");
                     mkdirSync(dirname(full), { recursive: true });
-                    const res = await fetch(u.url, { signal: AbortSignal.timeout(getLongTimeout(600_000)) });
+                    const res = await fetch(u.url, { signal: stall.signal });
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
                     // Stream into a fresh exclusive temp file: an existing file
                     // or symlink at the temp name is never truncated or written
                     // through. The body is read by one reader only (no Bun.write
                     // on the same response, which hangs once res.body is touched).
-                    tmp = await downloadToExclusiveTemp(res, full);
+                    tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
+                    stall.clear();
                     renameSync(tmp, full);
                     tmp = null;
                     const st = await stat(full); // local truth for the state record
@@ -459,6 +511,7 @@ export async function applyActions(
                     applied++;
                     downDone++; downBytes += a.size ?? u.size ?? 0; reportDown();
                 } catch (err) {
+                    stall.clear();
                     // Don't leak a half-written temp file on failure.
                     if (tmp) try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
                     results.failedRemoteIds.push(a.remoteId);
@@ -478,15 +531,18 @@ export async function applyActions(
     if (conflictActions.length > 0) {
         const pull: { remoteId: string; relPath: string; size?: number }[] = [];
         for (const a of conflictActions) {
+            // The local copy to keep. Usually the conflicting path itself; for
+            // a file the server renamed while it was edited here, the old path.
+            const keepPath = a.localPath ?? a.relPath;
             try {
-                const orig = resolveRealWithinRoot(root, a.relPath);
+                const orig = resolveRealWithinRoot(root, keepPath);
                 if (!orig) {
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `conflict ${a.relPath}`, error: `refused: ${unsafeLocalPathReason(a.relPath)} (${a.relPath})` });
+                    failures.push({ action: `conflict ${a.relPath}`, error: `refused: ${unsafeLocalPathReason(keepPath)} (${keepPath})` });
                     continue;
                 }
                 if (existsSync(orig)) {
-                    renameSync(orig, uniqueConflictPath(root, a.relPath));
+                    renameSync(orig, uniqueConflictPath(root, keepPath));
                 }
                 pull.push({ remoteId: a.remoteId, relPath: a.relPath, size: a.remoteSize });
             } catch (err) {
@@ -510,13 +566,15 @@ export async function applyActions(
                     return;
                 }
                 let tmp: string | null = null;
+                const stall = new StallTimer();
                 try {
                     const u = byId.get(p.remoteId);
                     if (!u) throw new Error("no download url returned");
                     mkdirSync(dirname(full), { recursive: true });
-                    const res = await fetch(u.url, { signal: AbortSignal.timeout(getLongTimeout(600_000)) });
+                    const res = await fetch(u.url, { signal: stall.signal });
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
-                    tmp = await downloadToExclusiveTemp(res, full);
+                    tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
+                    stall.clear();
                     renameSync(tmp, full);
                     tmp = null;
                     const st = await stat(full);
@@ -524,6 +582,7 @@ export async function applyActions(
                     applied++;
                     downDone++; downBytes += p.size ?? u.size ?? 0; reportDown();
                 } catch (err) {
+                    stall.clear();
                     if (tmp) try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
                     results.failedRemoteIds.push(p.remoteId);
                     failures.push({ action: `conflict-download ${p.relPath}`, error: (err as Error).message });
