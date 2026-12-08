@@ -88,7 +88,7 @@ export function startFakeSyncApi(): FakeSyncApi {
     const json = (data: unknown, status = 200) =>
         new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 
-    const base = "http://fake.local";
+    const base = "https://fake.local";
 
     async function handle(req: Request): Promise<Response> {
         {

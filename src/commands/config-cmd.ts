@@ -1,5 +1,6 @@
 import { loadConfig, updateConfig, getConfigPath, type DosyaConfig } from "../config";
 import { printJson, fatal, log, EXIT } from "../output";
+import { insecureApiBaseReason } from "../api-base";
 
 const HELP = `Manage CLI configuration.
 
@@ -9,7 +10,7 @@ Usage:
   dosya config path              Print config file location
 
 Keys:
-  api_base              API base URL (default: https://dosya.dev)
+  api_base              API base URL, HTTPS only (default: https://api.dosya.dev)
   default_workspace     Default workspace ID for commands
   sync_delta            "true" to enable block-level delta sync uploads (opt-in)
   sync_parallel         Max concurrent sync transfers (default 8, max 16)
@@ -89,6 +90,12 @@ export async function configSet(args: string[], flags: Record<string, string>): 
     }
     if (!isAllowedKey(key)) {
         fatal(`Unknown config key: ${key}. Available keys: ${ALLOWED_KEYS.join(", ")}`, EXIT.USAGE);
+    }
+    // Refuse it here rather than only at the next request, so a bad base
+    // never sits in the config file waiting to fail every command.
+    if (key === "api_base") {
+        const reason = insecureApiBaseReason(value);
+        if (reason) fatal(reason, EXIT.USAGE);
     }
 
     const config = await loadConfig();

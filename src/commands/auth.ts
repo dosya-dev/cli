@@ -1,4 +1,5 @@
 import { updateConfig, deleteConfig, loadConfig, resolveApiBase, getConfigPath, DEFAULT_API_BASE } from "../config";
+import { insecureApiBaseReason } from "../api-base";
 import { createClient, AuthError } from "../client";
 import { fatal, fatalError, log, warn, EXIT } from "../output";
 
@@ -30,7 +31,7 @@ Usage:
 Flags:
   --key -         Read the API key from stdin (safe for scripts)
   --key <key>     API key as an argument - see the note below
-  --api <url>     API base URL (default: ${DEFAULT_API_BASE})
+  --api <url>     API base URL, HTTPS only (default: ${DEFAULT_API_BASE})
   --revoke        On logout, also revoke the key server-side
 
 Environment:
@@ -138,6 +139,8 @@ export async function login(flags: Record<string, string>): Promise<void> {
     }
 
     const apiBase = flags.api || process.env.DOSYA_API_BASE || DEFAULT_API_BASE;
+    const baseProblem = insecureApiBaseReason(apiBase);
+    if (baseProblem) fatal(baseProblem, EXIT.USAGE);
     const client = createClient(apiBase, apiKey);
 
     try {

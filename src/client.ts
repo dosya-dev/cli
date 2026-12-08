@@ -3,6 +3,7 @@ import { ApiError, AuthError, MaintenanceError, NetworkError, httpErrorMessage }
 import { getRequestTimeout } from "./runtime";
 import { DEVICE_ID_HEADER, getDeviceId } from "./device-id";
 import { loadBookmark, saveBookmark, newerBookmark, isWellFormedBookmark } from "./bookmark-store";
+import { assertSecureApiBase } from "./api-base";
 
 export { ApiError, AuthError, MaintenanceError, NetworkError };
 
@@ -74,6 +75,8 @@ export class DosyaClient {
     private readonly persistBookmark: boolean;
 
     constructor(apiBase: string, apiKey: string, defaultTimeout = 30_000, opts: { persistBookmark?: boolean } = {}) {
+        // Before anything can send the key: every request carries it.
+        assertSecureApiBase(apiBase);
         this.apiBase = apiBase.replace(/\/$/, "");
         this.apiKey = apiKey;
         this.defaultTimeout = defaultTimeout;
