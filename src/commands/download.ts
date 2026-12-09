@@ -9,6 +9,7 @@ import { getLongTimeout, onInterrupt } from "../runtime";
 import { Resolver } from "../resolver";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
 import { resolveRealWithinRoot, unsafeLocalPathReason, openExclusiveTemp, downloadToExclusiveTemp } from "../sync/safe-path";
+import { sensitiveDownloadPathReason } from "../sync/sensitive-path";
 import { printJson, fatal, fatalError, log, debug, EXIT } from "../output";
 
 const HELP = `Download a file from dosya.dev.
@@ -25,6 +26,9 @@ Flags:
   --zip                     Download several files as one server-built zip
   --connections, -c <num>   Parallel connections (default: 8, max: 16)
   --force, -f               Overwrite an existing file without asking
+      --allow-sensitive     With --recursive, also write paths that can run code or
+                            grant access (.git/, .ssh/, .vscode/, shell rc files,
+                            autostart folders). Refused by default.
       --no-verify           Skip the ETag content-integrity check
   --workspace, -w <id>      Workspace for path lookups
   --key, -k <key>           API key override
@@ -810,6 +814,7 @@ async function downloadRecursive(
 
     const outDir = flags.output && flags.output !== "-" ? flags.output : ".";
     const isForce = flags.force !== undefined;
+    const allowSensitive = flags["allow-sensitive"] !== undefined;
     const remote = new SyncRemote(client, folder.workspaceId);
     const snap = await remote.snapshot(folder.id || null);
     const files = [...buildRemotePaths(snap.files, snap.folders, folder.id || null).values()];
@@ -849,6 +854,15 @@ async function downloadRecursive(
                 // sync/safe-path.ts.
                 const full = resolveRealWithinRoot(outDir, f.relPath);
                 if (!full) throw new Error(`refusing unsafe path from server: ${unsafeLocalPathReason(f.relPath)}`);
+                // Anyone who can add a file to the workspace also picks NEW
+                // names, which the no-clobber check below never sees:
+                // `.ssh/authorized_keys` or `.vscode/tasks.json` usually do
+                // not exist yet. Those destinations need an explicit opt-in.
+                // See sync/sensitive-path.ts.
+                if (!allowSensitive) {
+                    const why = sensitiveDownloadPathReason(f.relPath);
+                    if (why) throw new Error(`skipped because ${why}. Use --allow-sensitive to download it.`);
+                }
                 // Never clobber a local file without --force, same as single-file
                 // and --zip downloads. Anyone who can add a file to the workspace
                 // picks its name, so a remote `.env` would otherwise silently

@@ -51,6 +51,7 @@ const VALUE_FLAGS = new Set([
 /** Flags that take no value. */
 const BOOLEAN_FLAGS = new Set([
     "allow-custom-host",
+    "allow-sensitive",
     "allow-deletes",
     "contents",
     "daemon",
