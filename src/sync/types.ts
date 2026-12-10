@@ -64,6 +64,8 @@ export interface RemoteFile {
     updatedAt: number;
     version: number;
     relPath: string;
+    /** SHA-256 of the current bytes, when the listing was asked for hashes and the server has one. */
+    contentHash?: string;
 }
 
 /**

@@ -31,6 +31,7 @@ Commands:
   trash list           List, restore or empty the trash
   versions <file>      List or restore file versions
   sync add             Bidirectional folder sync (add/list/run/watch)
+  verify <dir> <ref>   Check a local folder is safely on dosya (SHA-256)
   workspace list       List all workspaces
   workspace create     Create a new workspace
   workspace delete     Delete a workspace
@@ -63,7 +64,8 @@ Environment variables:
 
 Exit codes:
   0 success   1 error   2 usage   3 auth failure   4 network failure
-  5 forbidden (your role may not do this)   75 paused for maintenance
+  5 forbidden (your role may not do this)   6 partial (sync run / verify:
+  some files failed, are missing or differ)   75 paused for maintenance
 
 Run 'dosya <command> --help' for command-specific help.
 
@@ -217,6 +219,11 @@ async function main(): Promise<void> {
             case "sync": {
                 const { sync } = await import("./commands/sync");
                 return await sync([sub, ...rest].filter(Boolean), flags, multi);
+            }
+
+            case "verify": {
+                const { verify } = await import("./commands/verify");
+                return await verify([sub, ...rest].filter(Boolean), flags);
             }
 
             case "workspace": {

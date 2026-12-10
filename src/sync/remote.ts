@@ -77,6 +77,9 @@ interface SnapshotFile {
     folder_id: string | null;
     updated_at: number;
     current_version: number;
+    /** Only with `hashes: true`: SHA-256 of the current bytes, null until computed. */
+    content_hash?: string | null;
+    hash_status?: string;
 }
 
 interface SnapshotResponse {
@@ -141,9 +144,15 @@ export function buildRemotePaths(files: SnapshotFile[], folders: FolderNode[], r
             updatedAt: file.updated_at,
             version: file.current_version,
             relPath,
+            ...(isSha256(file.content_hash) ? { contentHash: file.content_hash } : {}),
         });
     }
     return out;
+}
+
+/** True for a lowercase-hex SHA-256 digest, the format files.content_hash uses. */
+export function isSha256(v: unknown): v is string {
+    return typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 }
 
 /** Map of `relPath -> folderId` for every folder under the pair's root. */
@@ -224,7 +233,7 @@ export class SyncRemote {
     }
 
     /** Full or delta snapshot, paginated by cursor. Folders come on the first page. */
-    async snapshot(folderId: string | null, opts: { since?: number } = {}): Promise<{ files: SnapshotFile[]; folders: FolderNode[]; truncated: boolean }> {
+    async snapshot(folderId: string | null, opts: { since?: number; hashes?: boolean } = {}): Promise<{ files: SnapshotFile[]; folders: FolderNode[]; truncated: boolean }> {
         const files: SnapshotFile[] = [];
         let folders: FolderNode[] = [];
         let cursor: string | undefined;
@@ -234,6 +243,10 @@ export class SyncRemote {
             const params = new URLSearchParams({ workspace_id: this.workspaceId, limit: "5000" });
             if (folderId) params.set("folder_id", folderId);
             if (opts.since) params.set("since", String(opts.since));
+            // Ask for each file's SHA-256 (verify, upload --skip-existing).
+            // A server that predates the field ignores the flag, and every
+            // file then reads as "not hashed yet".
+            if (opts.hashes) params.set("hashes", "1");
             if (cursor) params.set("cursor", cursor);
             const data = await this.req<SnapshotResponse>(`/api/sync/snapshot?${params}`, { method: "GET" });
             files.push(...(data.files ?? []));

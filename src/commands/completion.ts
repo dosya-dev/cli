@@ -22,7 +22,7 @@ _dosya_completions() {
     cur="\${COMP_WORDS[COMP_CWORD]}"
     prev="\${COMP_WORDS[COMP_CWORD-1]}"
 
-    commands="auth upload download ls search info stat tree usage df mkdir cp star unstar starred trash versions share rm mv sync workspace member whoami config completion uninstall upgrade"
+    commands="auth upload download ls search info stat tree usage df mkdir cp star unstar starred trash versions share rm mv sync verify workspace member whoami config completion uninstall upgrade"
     global_flags="--json --quiet --debug --key --workspace --version --help --no-color --timeout"
 
     case "\${COMP_WORDS[1]}" in
@@ -164,6 +164,7 @@ _dosya() {
         'rm:Delete files or folders'
         'mv:Move or rename files or folders'
         'sync:Bidirectional folder sync'
+        'verify:Check a local folder is safely on dosya'
         'workspace:Manage workspaces'
         'member:Manage workspace members'
         'whoami:Show current user info'
@@ -356,6 +357,7 @@ complete -c dosya -n '__fish_use_subcommand' -a 'share' -d 'Create and manage sh
 complete -c dosya -n '__fish_use_subcommand' -a 'rm' -d 'Delete files or folders'
 complete -c dosya -n '__fish_use_subcommand' -a 'mv' -d 'Move or rename files or folders'
 complete -c dosya -n '__fish_use_subcommand' -a 'sync' -d 'Bidirectional folder sync'
+complete -c dosya -n '__fish_use_subcommand' -a 'verify' -d 'Check a local folder is safely on dosya'
 complete -c dosya -n '__fish_use_subcommand' -a 'workspace' -d 'Manage workspaces'
 complete -c dosya -n '__fish_use_subcommand' -a 'member' -d 'Manage workspace members'
 complete -c dosya -n '__fish_use_subcommand' -a 'whoami' -d 'Show current user info'

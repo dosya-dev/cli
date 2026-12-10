@@ -208,7 +208,7 @@ describe("issue 2: a refused or skipped upload never becomes a local delete", ()
         api.manifest.set("bad.exe", "refuse");
 
         const r = await runCycle(client, pair, false);
-        expect(r.failures).toEqual([{ action: "upload-new sub/bad.exe", error: "Blocked file type" }]);
+        expect(r.failures).toEqual([{ action: "upload-new sub/bad.exe", path: "sub/bad.exe", error: "Blocked file type" }]);
         expect(r.applied).toBe(1);
         expect(api.committedNames).toEqual(["ok.txt"]);
     });

@@ -151,7 +151,14 @@ dosya upload ./photos -r                    # Recursive directory upload
 dosya upload ./data --parallel 8            # Parallel uploads (default: 3)
 dosya upload ./file.txt -w <workspace_id>   # Target workspace
 dosya upload ./file.txt --folder <id>       # Target folder
+dosya upload ./archive -r --skip-existing   # Re-run a backup: send only new
+                                            # and changed files
 ```
+
+`--skip-existing` (with `-r`) compares each file with the one at the same path
+on dosya by size and SHA-256 and leaves out the ones that are already there.
+Changed files upload as a new version. It needs a key that can list files; if
+the listing cannot be read, nothing is uploaded.
 
 Files over 50 MB use a resumable multipart upload: parts are transferred
 concurrently, retried individually, and an interrupted upload picks up where it
@@ -209,6 +216,29 @@ files and larger files still upload whole. Trade-off: chunks are kept alongside
 the assembled file, so delta-synced files use extra storage for the dedup pool.
 
 Transfers are resumable; state lives in `~/.dosya/sync/`.
+
+**For scripts:** `dosya sync run --json` prints one object per pair with a
+`status` (`ok`, `partial`, `failed`), the counts, every failure with the
+server's reason, and `files`: each planned action with its own outcome. The
+exit code is `0` when everything was done, `6` when some files failed or
+deletions are held back, and `1` when nothing could be done.
+
+### Verify
+
+Check that a local folder is safely on dosya. Each local file is compared with
+the file at the same path by size and SHA-256; nothing is changed.
+
+```bash
+dosya verify ~/Pictures ws_abc123:Backups/Pictures   # Compare a folder
+dosya verify --pair <pair-id>                        # Compare a sync pair
+dosya verify ./archive ws_abc123:archive --json      # Full lists for scripts
+dosya verify ./archive ws_abc123:archive --size-only # Fast, no hashing
+```
+
+Results: identical, same size only (dosya has not hashed that file yet),
+different, missing on dosya, and only on dosya. Exit code `6` when a file is
+missing or different; with `--strict`, also for size-only matches and files
+that exist only on dosya.
 
 ### Workspace Management
 
@@ -289,6 +319,28 @@ dosya sync watch                               # …or keep it live
 dosya sync add ~/Pictures ws_abc123:Photos --mode push-safe --exclude '*.tmp'
 ```
 
+### Back up a folder every night
+
+```bash
+# One-time: an upload-only sync pair. push-safe never deletes on dosya.
+dosya sync add ~/Archive ws_abc123:Backups/Archive --mode push-safe
+
+# Nightly (cron, launchd, Task Scheduler):
+dosya sync run --json > /var/log/dosya-backup.json
+case $? in
+  0) ;;                                        # everything uploaded
+  6) echo "backup incomplete, see the log" ;;  # some files failed: run again
+  *) echo "backup failed" ;;
+esac
+
+# Weekly: prove it. Exit 6 lists what is missing or different.
+dosya verify --pair <pair-id>
+```
+
+Deleted and overwritten files stay recoverable: deletions go to the trash
+(`dosya trash list`), and every upload over an existing file keeps the old one
+as a version (`dosya versions <file>`).
+
 ### Clean up and recover
 
 ```bash
@@ -340,6 +392,8 @@ dosya usage --json | jq '.stats | {used: .total_bytes, cap: .storage_cap_bytes}'
 | `3` | Authentication failure (the key is invalid or expired) |
 | `4` | Network failure |
 | `5` | Forbidden (the key is valid, but your role may not do this) |
+| `6` | Partial: `sync run` left work undone (some files failed, deletions held back), or `verify` found files missing or different |
+| `75` | Paused for maintenance; nothing was changed, run it again later |
 
 A recursive upload exits non-zero if any file failed, so scripts can detect
 partial success.

@@ -62,10 +62,17 @@ export interface SyncResults {
     permanentFailures: RefusedAction[];
 }
 
+/** One action that did not complete. `path` is the root-relative path it was for. */
+export interface SyncFailure {
+    action: string;
+    error: string;
+    path?: string;
+}
+
 export interface ApplyResult {
     applied: number;
     conflicts: number;
-    failures: { action: string; error: string }[];
+    failures: SyncFailure[];
     results: SyncResults;
 }
 
@@ -206,7 +213,7 @@ export async function applyActions(
     folders: FolderNode[],
     onProgress?: SyncProgressFn,
 ): Promise<ApplyResult> {
-    const failures: { action: string; error: string }[] = [];
+    const failures: SyncFailure[] = [];
     let applied = 0;
     const conflicts = actions.filter(a => a.kind === "conflict").length;
     const results: SyncResults = {
@@ -222,9 +229,9 @@ export async function applyActions(
         const message = (err as Error).message;
         if (isPermanentSyncError(err)) {
             results.permanentFailures.push({ relPath, action, message });
-            failures.push({ action: `${action} ${relPath}`, error: `${message} (${PERMANENT_HINT})` });
+            failures.push({ action: `${action} ${relPath}`, path: relPath, error: `${message} (${PERMANENT_HINT})` });
         } else {
-            failures.push({ action: `${action} ${relPath}`, error: message });
+            failures.push({ action: `${action} ${relPath}`, path: relPath, error: message });
         }
     };
     const root = pair.local;
@@ -316,6 +323,7 @@ export async function applyActions(
                 if (a.remoteId) results.skippedWithheldIds.push(a.remoteId);
                 failures.push({
                     action: `upload-new ${a.relPath}`,
+                    path: a.relPath,
                     error: `skipped: this file was synced before, but neither it nor its folder "${parentPath}" is in the workspace listing any more. `
                         + `Uploading would re-create that folder as a new, unrestricted one, so the local file was left untouched and nothing was written to the server. `
                         + `If the folder was hidden, locked or its access revoked, ask the workspace owner; if it was really deleted, move the file to another folder to upload it.`,
@@ -341,7 +349,7 @@ export async function applyActions(
                 const size = (await stat(p.full)).size;
                 uploadItems.push({ relPath: p.relPath, name: p.name, size, folderId: p.folderId, localPath: p.full });
             } catch (err) {
-                failures.push({ action: `upload-new ${p.relPath}`, error: (err as Error).message });
+                failures.push({ action: `upload-new ${p.relPath}`, path: p.relPath, error: (err as Error).message });
             }
         }));
     }
@@ -409,7 +417,11 @@ export async function applyActions(
                     const id = trackedIdByRel.get(item.relPath);
                     if (id) results.failedRemoteIds.push(id);
                 }
-                failures.push({ action: "upload-new batch", error: (err as Error).message });
+                // One line per file, not one for the batch: a script reading
+                // --json must be able to tell which files did not make it.
+                for (const item of smallNew) {
+                    failures.push({ action: `upload-new ${item.relPath}`, path: item.relPath, error: (err as Error).message });
+                }
             }
         }
     }
@@ -467,7 +479,7 @@ export async function applyActions(
                 const full = resolveRealWithinRoot(root, a.localPath);
                 if (!full) {
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `download ${a.relPath}`, error: `refused: ${unsafeLocalPathReason(a.localPath)} (${a.localPath})` });
+                    failures.push({ action: `download ${a.relPath}`, path: a.relPath, error: `refused: ${unsafeLocalPathReason(a.localPath)} (${a.localPath})` });
                     return;
                 }
                 // A download-new is planned only for a path the local scan did
@@ -477,7 +489,7 @@ export async function applyActions(
                 // not ours to replace - refuse instead of renaming over it.
                 if (a.kind === "download-new" && existsSync(full)) {
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `download ${a.relPath}`, error: `refused: a local file already exists at ${a.localPath} and is not part of this sync (ignored or differs only by case)` });
+                    failures.push({ action: `download ${a.relPath}`, path: a.relPath, error: `refused: a local file already exists at ${a.localPath} and is not part of this sync (ignored or differs only by case)` });
                     return;
                 }
                 // The excludes only ever saw the remote's spelling of the path.
@@ -486,7 +498,7 @@ export async function applyActions(
                 // to the real `.git` on a filesystem that aliases them.
                 if (landsInExcluded(root, a.localPath, isExcluded)) {
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `download ${a.relPath}`, error: `refused: ${a.localPath} resolves to an excluded local path` });
+                    failures.push({ action: `download ${a.relPath}`, path: a.relPath, error: `refused: ${a.localPath} resolves to an excluded local path` });
                     return;
                 }
                 let tmp: string | null = null;
@@ -515,12 +527,12 @@ export async function applyActions(
                     // Don't leak a half-written temp file on failure.
                     if (tmp) try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `download ${a.relPath}`, error: (err as Error).message });
+                    failures.push({ action: `download ${a.relPath}`, path: a.relPath, error: (err as Error).message });
                 }
             })));
         } catch (err) {
             for (const a of downloads) results.failedRemoteIds.push(a.remoteId);
-            failures.push({ action: "download-manifest", error: (err as Error).message });
+            for (const a of downloads) failures.push({ action: `download ${a.relPath}`, path: a.relPath, error: (err as Error).message });
         }
     }
 
@@ -538,7 +550,7 @@ export async function applyActions(
                 const orig = resolveRealWithinRoot(root, keepPath);
                 if (!orig) {
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `conflict ${a.relPath}`, error: `refused: ${unsafeLocalPathReason(keepPath)} (${keepPath})` });
+                    failures.push({ action: `conflict ${a.relPath}`, path: a.relPath, error: `refused: ${unsafeLocalPathReason(keepPath)} (${keepPath})` });
                     continue;
                 }
                 if (existsSync(orig)) {
@@ -547,7 +559,7 @@ export async function applyActions(
                 pull.push({ remoteId: a.remoteId, relPath: a.relPath, size: a.remoteSize });
             } catch (err) {
                 results.failedRemoteIds.push(a.remoteId);
-                failures.push({ action: `conflict ${a.relPath}`, error: (err as Error).message });
+                failures.push({ action: `conflict ${a.relPath}`, path: a.relPath, error: (err as Error).message });
             }
         }
         try {
@@ -557,12 +569,12 @@ export async function applyActions(
                 const full = resolveRealWithinRoot(root, p.relPath);
                 if (!full) {
                     results.failedRemoteIds.push(p.remoteId);
-                    failures.push({ action: `conflict-download ${p.relPath}`, error: `refused: ${unsafeLocalPathReason(p.relPath)} (${p.relPath})` });
+                    failures.push({ action: `conflict-download ${p.relPath}`, path: p.relPath, error: `refused: ${unsafeLocalPathReason(p.relPath)} (${p.relPath})` });
                     return;
                 }
                 if (landsInExcluded(root, p.relPath, isExcluded)) {
                     results.failedRemoteIds.push(p.remoteId);
-                    failures.push({ action: `conflict-download ${p.relPath}`, error: `refused: ${p.relPath} resolves to an excluded local path` });
+                    failures.push({ action: `conflict-download ${p.relPath}`, path: p.relPath, error: `refused: ${p.relPath} resolves to an excluded local path` });
                     return;
                 }
                 let tmp: string | null = null;
@@ -585,12 +597,12 @@ export async function applyActions(
                     stall.clear();
                     if (tmp) try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
                     results.failedRemoteIds.push(p.remoteId);
-                    failures.push({ action: `conflict-download ${p.relPath}`, error: (err as Error).message });
+                    failures.push({ action: `conflict-download ${p.relPath}`, path: p.relPath, error: (err as Error).message });
                 }
             })));
         } catch (err) {
             for (const p of pull) results.failedRemoteIds.push(p.remoteId);
-            failures.push({ action: "conflict-download-manifest", error: (err as Error).message });
+            for (const p of pull) failures.push({ action: `conflict-download ${p.relPath}`, path: p.relPath, error: (err as Error).message });
         }
     }
 
@@ -603,7 +615,7 @@ export async function applyActions(
             if (!to || !from) {
                 results.failedRemoteIds.push(a.remoteId);
                 const bad = !from ? a.fromPath : a.toPath;
-                failures.push({ action: `move-local ${a.fromPath}`, error: `refused: ${unsafeLocalPathReason(bad)} (${bad})` });
+                failures.push({ action: `move-local ${a.fromPath}`, path: a.fromPath, error: `refused: ${unsafeLocalPathReason(bad)} (${bad})` });
                 continue;
             }
             // Same last-moment check as download-new: whatever spelling the
@@ -611,7 +623,7 @@ export async function applyActions(
             // must not be an excluded or protected path.
             if (landsInExcluded(root, a.toPath, isExcluded)) {
                 results.failedRemoteIds.push(a.remoteId);
-                failures.push({ action: `move-local ${a.fromPath}`, error: `refused: ${a.toPath} resolves to an excluded local path` });
+                failures.push({ action: `move-local ${a.fromPath}`, path: a.fromPath, error: `refused: ${a.toPath} resolves to an excluded local path` });
                 continue;
             }
             // Never rename over a different file. The planner only checks its
@@ -622,7 +634,7 @@ export async function applyActions(
             // the same inode on a case-folding filesystem and is allowed.
             if (occupiedByOtherFile(from, to)) {
                 results.failedRemoteIds.push(a.remoteId);
-                failures.push({ action: `move-local ${a.fromPath}`, error: `refused: ${a.toPath} already exists locally` });
+                failures.push({ action: `move-local ${a.fromPath}`, path: a.fromPath, error: `refused: ${a.toPath} already exists locally` });
                 continue;
             }
             mkdirSync(dirname(to), { recursive: true });
@@ -631,7 +643,7 @@ export async function applyActions(
             applied++;
         } catch (err) {
             results.failedRemoteIds.push(a.remoteId);
-            failures.push({ action: `move-local ${a.fromPath}`, error: (err as Error).message });
+            failures.push({ action: `move-local ${a.fromPath}`, path: a.fromPath, error: (err as Error).message });
         }
     }
 
@@ -642,14 +654,14 @@ export async function applyActions(
             const target = resolveRealWithinRoot(root, a.localPath);
             if (!target) {
                 results.failedRemoteIds.push(a.remoteId);
-                failures.push({ action: `delete-local ${a.localPath}`, error: `refused: ${unsafeLocalPathReason(a.localPath)} (${a.localPath})` });
+                failures.push({ action: `delete-local ${a.localPath}`, path: a.localPath, error: `refused: ${unsafeLocalPathReason(a.localPath)} (${a.localPath})` });
                 continue;
             }
             rmSync(target, { force: true });
             applied++;
         } catch (err) {
             results.failedRemoteIds.push(a.remoteId);
-            failures.push({ action: `delete-local ${a.localPath}`, error: (err as Error).message });
+            failures.push({ action: `delete-local ${a.localPath}`, path: a.localPath, error: (err as Error).message });
         }
     }
 

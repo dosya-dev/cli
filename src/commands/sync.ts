@@ -3,13 +3,14 @@ import { statSync, existsSync, mkdirSync, openSync, writeFileSync, readFileSync,
 import { spawn } from "child_process";
 import { createClient } from "../client";
 import { requireAuth } from "../config";
-import { printTable, printJson, fatal, fatalError, log, progressEnd, EXIT } from "../output";
+import { printTable, printJson, fatal, fatalError, log, warn, progressEnd, EXIT } from "../output";
 import { isCompiledBinary } from "../runtime";
 import { confirm } from "../prompt";
 import { Resolver } from "../resolver";
 import { pairId, loadSyncConfig, saveSyncConfig, syncDir } from "../sync/config";
 import { loadState, removeState } from "../sync/state";
 import { runCycle, describeHeldBack } from "../sync/engine";
+import { cycleStatus, exitCodeForStatuses, perFileResults, type RunStatus } from "../sync/outcome";
 import { makeSyncReporter } from "../sync/progress";
 import { watchPair } from "../sync/watch";
 import type { SyncPair, SyncMode, ConflictStrategy, SyncAction } from "../sync/types";
@@ -94,11 +95,20 @@ Add flags:
 
 Run flags:
   --dry-run           Show the plan without changing anything
+  --json              One object per pair: status (ok, partial, failed), counts,
+                      failures, and "files" with each action's own outcome
   --allow-deletes     Apply deletions the safety check held back. When a run
                       would delete more than half of the tracked files, those
                       deletions are held and reported instead; they stay
                       pending until you confirm them with this flag or bring
                       the files back.
+
+Exit codes for run:
+  0 everything done   1 nothing could be done   6 partial: some files failed
+  or deletions are held back (run again, or see --json)
+
+Backups: use --mode push-safe. It uploads new and changed files and never
+deletes anything on dosya. Check the result with 'dosya verify'.
 
 A .dosyaignore file at the sync root (one glob per line) is also honoured.
 With --conflict keep-both, a conflicting local file is preserved as
@@ -178,7 +188,15 @@ async function syncAdd(rest: string[], flags: Record<string, string>, multi: Rec
         saveSyncConfig(cfg);
 
         if (flags.json !== undefined) printJson(pair);
-        else log(`Added sync pair ${id}: ${local} <-> ${remoteRef} (${mode})`);
+        else {
+            log(`Added sync pair ${id}: ${local} <-> ${remoteRef} (${mode})`);
+            // Two-way is the default, and it is the mode that deletes on both
+            // sides. Someone setting up a backup rarely wants that.
+            if (flags.mode === undefined) {
+                warn("this pair mirrors deletions both ways. For a backup, use --mode push-safe: it uploads and never deletes on dosya. "
+                    + `Change it with: dosya sync remove ${id} && dosya sync add ${localArg} ${remoteRef} --mode push-safe`);
+            }
+        }
     } catch (err) {
         fatalError(err);
     }
@@ -234,7 +252,7 @@ async function syncRun(rest: string[], flags: Record<string, string>): Promise<v
     }
     const dryRun = flags["dry-run"] !== undefined;
 
-    let anyFail = false;
+    const statuses: RunStatus[] = [];
     const summary: unknown[] = [];
     try {
         for (const p of pairs) {
@@ -260,12 +278,19 @@ async function syncRun(rest: string[], flags: Record<string, string>): Promise<v
                 }
                 summary.push({ pair: p.id, plan: res.plan, ...heldJson });
             } else {
+                const status = cycleStatus(res);
+                statuses.push(status);
                 if (flags.json === undefined) {
                     log(`[${p.id}] applied ${res.applied}, ${res.conflicts} conflict(s), ${res.failures.length} failure(s)`);
                     for (const f of res.failures) console.error(`  failed: ${f.action}: ${f.error}`);
                 }
-                if (res.failures.length > 0) anyFail = true;
-                summary.push({ pair: p.id, applied: res.applied, conflicts: res.conflicts, failures: res.failures, ...heldJson });
+                summary.push({
+                    pair: p.id, status, applied: res.applied, conflicts: res.conflicts, failures: res.failures,
+                    // Every planned action with its own outcome, so a script
+                    // can tell exactly which files are safe on the server.
+                    files: perFileResults(res.plan, res.failures),
+                    ...heldJson,
+                });
             }
         }
     } catch (err) {
@@ -273,7 +298,8 @@ async function syncRun(rest: string[], flags: Record<string, string>): Promise<v
     }
 
     if (flags.json !== undefined) printJson(summary);
-    if (anyFail) process.exit(EXIT.ERROR);
+    const code = exitCodeForStatuses(statuses);
+    if (code !== EXIT.OK) process.exit(code);
 }
 
 async function syncWatch(rest: string[], flags: Record<string, string>): Promise<void> {

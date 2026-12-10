@@ -208,6 +208,13 @@ export const EXIT = {
      * would loop on a 403 forever - no new key fixes a missing permission.
      */
     FORBIDDEN: 5,
+    /**
+     * Some of the work was done and some was not: a `sync run` where part of
+     * the files failed or deletions were held back, or a `verify` that found
+     * files missing or different. A script must not read this as success,
+     * and retrying the same command is the usual answer.
+     */
+    PARTIAL: 6,
     TEMPFAIL: 75,
 } as const;
 

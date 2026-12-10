@@ -16,6 +16,9 @@ import {
     type ResumableInfo, type UploadedFile,
 } from "../multipart";
 import { printJson, fatal, fatalError, log, debug, EXIT } from "../output";
+import { SyncRemote, buildRemotePaths } from "../sync/remote";
+import type { RemoteFile } from "../sync/types";
+import { compareFile, indexRemote, pathKey } from "../compare";
 import { checkUploadFile, checkBatchFitsQuota, type UploadLimits } from "@dosya-dev/shared";
 
 /** Listing every rejected path in a 5000-file tree is not a report, it is noise. */
@@ -107,11 +110,16 @@ Flags:
   --parallel, -c <n>     Max concurrent uploads (default: 3, max: 16). Clamped
                          to the workspace's concurrent-upload limit.
   --version-of <file>    Upload as a new version of an existing file (single file)
+  --skip-existing        With --recursive: skip files already on dosya with the
+                         same path, size and SHA-256. Changed files upload as a
+                         new version. Use it to re-run a backup without
+                         re-sending everything.
   --json, -j             Output as JSON
 
 Examples:
   dosya upload report.pdf --workspace ws_abc123
   dosya upload ./project --recursive --workspace ws_abc123
+  dosya upload ./archive -r --skip-existing -w ws_abc123
   dosya upload photo.jpg -w ws_abc123 --folder fld_xyz
   dosya upload report-v2.pdf --version-of report.pdf`;
 
@@ -463,6 +471,10 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     if (flags["version-of"] && (isRecursive || !stat.isFile())) {
         fatal("--version-of can only be used with a single file.", EXIT.USAGE);
     }
+    const skipExisting = flags["skip-existing"] !== undefined;
+    if (skipExisting && !isRecursive) {
+        fatal("--skip-existing works with --recursive.", EXIT.USAGE);
+    }
 
     if (stat.isFile()) {
         // One file, one rule check. Cheap here and it saves the multipart
@@ -774,6 +786,52 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     }
 
     // Upload files with promise-based concurrency limiter
+    // --skip-existing: leave out every file the server already holds at the
+    // same path with the same bytes. Without it, a re-run sends every file
+    // again and each one becomes a new version of itself.
+    const skippedFiles: string[] = [];
+    let sizeOnlySkips = 0;
+    if (skipExisting) {
+        let remote: Map<string, RemoteFile>;
+        try {
+            const snap = await new SyncRemote(client, workspaceId).snapshot(rootTargetId, { hashes: true });
+            if (snap.truncated) throw new Error("dosya returned an incomplete listing");
+            remote = indexRemote(buildRemotePaths(snap.files, snap.folders, rootTargetId).values());
+        } catch (err) {
+            // Never fall back to uploading everything: the person asked not to.
+            const message = `Could not read what is already on dosya (${(err as Error).message}). Nothing was uploaded. `
+                + "An upload-only API key cannot list files; use a key that can read.";
+            if (isJson) { printJson({ ok: false, error: message }); process.exit(EXIT.ERROR); }
+            fatal(message);
+        }
+        const keep: string[] = [];
+        const checkSem = new Semaphore(4);
+        await Promise.all(allFiles.map(fp => checkSem.run(async () => {
+            const rel = relPath(fp);
+            const v = await compareFile({ relPath: rel, absPath: fp, size: screened.sizes.get(fp) ?? 0 }, remote.get(pathKey(rel)));
+            if (v.verdict === "match" || v.verdict === "size-match") {
+                skippedFiles.push(rel);
+                if (v.verdict === "size-match") sizeOnlySkips++;
+            } else {
+                keep.push(fp);
+            }
+        })));
+        // Keep the walk order for the upload phase.
+        const keepSet = new Set(keep);
+        const ordered = allFiles.filter(fp => keepSet.has(fp));
+        allFiles.length = 0;
+        allFiles.push(...ordered);
+        if (!isJson) {
+            const bySize = sizeOnlySkips > 0 ? ` (${sizeOnlySkips} matched by size only: dosya has not hashed them yet)` : "";
+            log(`${skippedFiles.length} file(s) already on dosya, skipped${bySize}. ${allFiles.length} to upload.`);
+        }
+        if (allFiles.length === 0) {
+            if (isJson) printJson({ uploaded: 0, failed: 0, skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), failures: [], files: [] });
+            else log("Done. Nothing new to upload.");
+            return;
+        }
+    }
+
     let completed = 0;
     let failed = 0;
     const results: UploadResult[] = [];
@@ -897,9 +955,12 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     batch?.done();
 
     if (isJson) {
-        printJson({ uploaded: completed, failed, failures, files: results });
+        printJson({
+            uploaded: completed, failed, failures, files: results,
+            ...(skipExisting ? { skipped: skippedFiles.length, skipped_files: skippedFiles.sort() } : {}),
+        });
     } else {
-        log(`Done. ${completed} uploaded, ${failed} failed.`);
+        log(`Done. ${completed} uploaded, ${failed} failed${skipExisting ? `, ${skippedFiles.length} skipped` : ""}.`);
     }
 
     // A partial upload must not look like success to a calling script

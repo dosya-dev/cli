@@ -5,7 +5,7 @@ import { loadState, saveState } from "./state";
 import { scanLocal, type ScanResult } from "./scan";
 import { SyncRemote, buildRemotePaths } from "./remote";
 import { reconcilePlan, type HoldReason, type ReconcilePlan } from "./reconcile";
-import { applyActions, type SyncResults } from "./executor";
+import { applyActions, type SyncFailure, type SyncResults } from "./executor";
 import { recordPermanentFailures, suppressPermanentFailures } from "./permanent";
 import { debug } from "../output";
 import type { SyncPair, SyncPairState, SyncFileRecord, RemoteFile, SyncAction, SyncProgressFn, PermanentFailure } from "./types";
@@ -173,7 +173,7 @@ export interface CycleResult {
     plan: SyncAction[];
     applied: number;
     conflicts: number;
-    failures: { action: string; error: string }[];
+    failures: SyncFailure[];
     /**
      * Deletions the safety valve withheld this cycle, and why. They stay
      * pending (their state records are kept) - the caller should say so, not
