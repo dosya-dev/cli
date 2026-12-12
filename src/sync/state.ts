@@ -17,6 +17,7 @@ export function loadState(pairId: string): SyncPairState {
             files: parsed.files ?? {},
             folders: parsed.folders ?? {},
             permanentFailures: parsed.permanentFailures ?? {},
+            sensitiveRefusals: parsed.sensitiveRefusals ?? {},
         };
     } catch {
         return { pairId, lastFullSyncAt: 0, files: {}, folders: {}, permanentFailures: {} };

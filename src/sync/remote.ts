@@ -1,7 +1,7 @@
 import { statSync } from "fs";
 import { DosyaClient } from "../client";
 import { getLongTimeout } from "../runtime";
-import { uploadMultipart, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, type ResumableInfo } from "../multipart";
+import { uploadMultipart, UploadSessionMismatchError, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, type ResumableInfo } from "../multipart";
 import { Semaphore } from "../semaphore";
 import { chunkFile } from "./chunker";
 import type { FolderNode } from "../resolver";
@@ -372,10 +372,12 @@ export class SyncRemote {
      * a single streamed PUT. The `X-Dosya-Sync` header suppresses the activity
      * event, matching the batch path.
      */
-    async uploadViaInit(localPath: string, name: string, size: number, mime: string, folderId: string | null, fileId: string | null): Promise<UploadResult> {
+    async uploadViaInit(localPath: string, name: string, size: number, mime: string, folderId: string | null, fileId: string | null, fresh = false): Promise<UploadResult> {
         // Reuse an interrupted session for this exact file (cross-run resume).
+        // `fresh` skips that: set on the one retry after the server's record
+        // contradicted the sidecar.
         const dest = { workspace_id: this.workspaceId, folder_id: folderId, file_id: fileId, file_name: name };
-        const resumed = loadUploadSession(localPath, size, this.client.apiBase, dest);
+        const resumed = fresh ? null : loadUploadSession(localPath, size, this.client.apiBase, dest);
         let sessionId: string;
         let uploadUrl: string;
         let resumable: ResumableInfo | null;
@@ -397,7 +399,20 @@ export class SyncRemote {
         }
 
         if (resumable) {
-            const f = await uploadMultipart({ client: this.client, filePath: localPath, size, sessionId, resumable, concurrency: 4, bar: null, headers: SYNC_HEADER });
+            let f;
+            try {
+                f = await uploadMultipart({ client: this.client, filePath: localPath, size, sessionId, resumable, concurrency: 4, bar: null, headers: SYNC_HEADER, resumed: resumed !== null });
+            } catch (err) {
+                // The server's record of a resumed session is for another
+                // upload: the sidecar is stale or planted. Nothing was sent.
+                // Drop it and upload through a session of our own.
+                if (resumed && err instanceof UploadSessionMismatchError) {
+                    debug(`sync: ${err.message}; starting a new upload for ${name}`);
+                    removeUploadSession(localPath);
+                    return this.uploadViaInit(localPath, name, size, mime, folderId, fileId, true);
+                }
+                throw err;
+            }
             removeUploadSession(localPath); // success - drop the sidecar
             // The complete response's created_at equals the file row's updated_at
             // (one `now` per request, both branches).

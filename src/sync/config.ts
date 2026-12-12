@@ -76,6 +76,20 @@ export function saveSyncConfig(config: SyncConfig): void {
 }
 
 /**
+ * Turn a pair's allow-sensitive setting on or off, in place. Returns the pair,
+ * or null when no pair has that id. Off removes the key rather than storing
+ * `false`, so a pair that never opted in and one that opted out read the same.
+ * See ./sensitive-sync.ts.
+ */
+export function setPairAllowSensitive(config: SyncConfig, id: string, allow: boolean): SyncPair | null {
+    const pair = config.pairs.find(p => p.id === id);
+    if (!pair) return null;
+    if (allow) pair.allowSensitive = true;
+    else delete pair.allowSensitive;
+    return pair;
+}
+
+/**
  * Whether this platform's default filesystems fold case. On Windows and macOS
  * `.GIT` and `.git` are the same directory, so an exclude has to match both or
  * a remote path that differs only by case walks straight into an ignored one

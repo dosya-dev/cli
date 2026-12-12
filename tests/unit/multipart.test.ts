@@ -3,9 +3,11 @@ import { mkdtempSync, writeFileSync, rmSync, utimesSync, existsSync, statSync } 
 import { join } from "path";
 import { tmpdir } from "os";
 import {
-    uploadMultipart, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, isUploadSidecarName,
+    uploadMultipart, UploadSessionMismatchError, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, isUploadSidecarName,
     type ResumableInfo, type UploadDestination,
 } from "../../src/multipart";
+import { SyncRemote } from "../../src/sync/remote";
+import { ApiError } from "../../src/errors";
 
 let dir: string;
 let filePath: string;
@@ -20,12 +22,13 @@ beforeEach(() => {
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-const resumable = (): ResumableInfo => ({
+/** Resume state as upload/init returns it for `sessionId`: 25 bytes in 10-byte parts. */
+const resumable = (sessionId = "upl_1"): ResumableInfo => ({
     part_size: 10,
     total_parts: 3,
-    part_upload_url: "/api/upload/upl_1/part",
-    complete_url: "/api/upload/upl_1/complete",
-    status_url: "/api/upload/upl_1/status",
+    part_upload_url: `/api/upload/${sessionId}/part`,
+    complete_url: `/api/upload/${sessionId}/complete`,
+    status_url: `/api/upload/${sessionId}/status`,
 });
 
 /** Minimal stand-in for DosyaClient that records the parts it was asked to send. */
@@ -148,18 +151,18 @@ const DEST: UploadDestination = { workspace_id: "ws_1", folder_id: "fld_D", file
 
 describe("upload session sidecar", () => {
     it("round-trips a session", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST));
         const loaded = loadUploadSession(filePath, SIZE, API_BASE, DEST);
         expect(loaded?.session_id).toBe("upl_9");
     });
 
     it("rejects a sidecar when the file size changed", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST));
         expect(loadUploadSession(filePath, SIZE + 1, API_BASE, DEST)).toBeNull();
     });
 
     it("rejects a sidecar when the file was modified", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST));
         // Resuming against edited content would assemble a corrupt object
         const future = new Date(Date.now() + 60_000);
         utimesSync(filePath, future, future);
@@ -167,7 +170,7 @@ describe("upload session sidecar", () => {
     });
 
     it("returns null once removed", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST));
         removeUploadSession(filePath);
         expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)).toBeNull();
     });
@@ -226,34 +229,334 @@ describe("upload session sidecar", () => {
     // Bug report 2026-12-05, issue 7: an interrupted upload to folder D,
     // re-run with --folder E, completed into D and reported success.
     it("does not resume a session opened for another folder", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST));
         expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, folder_id: "fld_E" })).toBeNull();
         expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, folder_id: null })).toBeNull();
     });
 
     it("does not resume a session for another workspace, name or version target", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST));
         expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, workspace_id: "ws_2" })).toBeNull();
         expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, file_name: "other.bin" })).toBeNull();
         expect(loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, file_id: "file_1" })).toBeNull();
     });
 
     it("keeps the other destination's sidecar on disk (a new session replaces it)", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST));
         loadUploadSession(filePath, SIZE, API_BASE, { ...DEST, folder_id: "fld_E" });
         expect(existsSync(`${filePath}.dosya-upload`)).toBe(true);
     });
 
     it("never resumes a sidecar written before destinations were recorded", () => {
-        const legacy = makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST) as { dest?: unknown };
+        const legacy = makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST) as { dest?: unknown };
         delete legacy.dest;
         writeFileSync(`${filePath}.dosya-upload`, JSON.stringify(legacy));
         expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)).toBeNull();
     });
 
     it("writes the sidecar owner-only (0600)", () => {
-        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable(), DEST));
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_9", SIZE, resumable("upl_9"), DEST));
         expect(statSync(`${filePath}.dosya-upload`).mode & 0o777).toBe(0o600);
+    });
+});
+
+/**
+ * Bounty report 2026-12-12: a sidecar is a plain file next to the upload
+ * target, and it was trusted once its URLs were on the API's origin. A planted
+ * one with `total_parts: 0` and `complete_url` set to another API path made
+ * the CLI skip every part and send an authenticated POST to that path.
+ * Resume state is now bound to the one session it names.
+ */
+describe("upload sidecar is bound to its own session", () => {
+    /** Write a sidecar as a planter would: straight to disk, any shape. */
+    function plant(sessionId: string, r: Partial<ResumableInfo>, extra: Record<string, unknown> = {}) {
+        const sidecar = { ...makeSidecar(filePath, sessionId, SIZE, { ...resumable(sessionId), ...r } as ResumableInfo, DEST), ...extra };
+        writeFileSync(`${filePath}.dosya-upload`, JSON.stringify(sidecar));
+    }
+    const load = () => loadUploadSession(filePath, SIZE, API_BASE, DEST);
+
+    it("control: a sidecar exactly as the CLI writes it still resumes", () => {
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_ws_1_AbC123", SIZE, resumable("upl_ws_1_AbC123"), DEST));
+        const loaded = load();
+        expect(loaded?.session_id).toBe("upl_ws_1_AbC123");
+        expect(loaded?.resumable.complete_url).toBe("/api/upload/upl_ws_1_AbC123/complete");
+    });
+
+    it("rejects total_parts 0 with a complete_url on another API path (the reported plant)", () => {
+        plant("upl_x", { total_parts: 0, complete_url: "/api/shares/lnk_VICTIM/revoke" });
+        expect(load()).toBeNull();
+    });
+
+    it("never sends the planted POST: the upload falls back to a fresh session", async () => {
+        plant("upl_x", { total_parts: 0, complete_url: "/api/shares/lnk_VICTIM/revoke" });
+        // What uploadViaInit does: resume only when a session loads.
+        const resumed = load();
+        const calls: string[] = [];
+        const client = {
+            async get(path: string) { calls.push(`GET ${path}`); return { ok: true, uploaded_parts: [] }; },
+            async request(path: string, init: { method?: string }) {
+                calls.push(`${init.method} ${path}`);
+                return { ok: true, status: 200, headers: new Headers(), data: { ok: true, part_number: 1, etag: "x", file: { id: "f", name: "n", size_bytes: SIZE, version: 1 } } };
+            },
+        };
+        if (resumed) {
+            await uploadMultipart({ client: client as never, filePath, size: SIZE, sessionId: resumed.session_id, resumable: resumed.resumable, concurrency: 1, bar: null });
+        }
+        expect(calls).toEqual([]);
+    });
+
+    it("rejects each resume URL that is not the session's own endpoint", () => {
+        for (const bad of [
+            { complete_url: "/api/files/f1/share" },
+            { complete_url: "https://api.dosya.dev/api/files/f1/share" },
+            { status_url: "/api/files/f1" },
+            { part_upload_url: "/api/files/f1/content" },
+            // Right endpoint, wrong session.
+            { complete_url: "/api/upload/upl_other/complete" },
+            { part_upload_url: "/api/upload/upl_other/part" },
+            { status_url: "/api/upload/upl_other/status" },
+            // Swapped roles within the right session.
+            { complete_url: "/api/upload/upl_9/part" },
+            { part_upload_url: "/api/upload/upl_9/complete" },
+            // Shapes a URL parser would fold back onto, or past, the endpoint.
+            { complete_url: "/api/upload/upl_9/complete/../../../shares/lnk_1/revoke" },
+            { complete_url: "/api/upload/upl_9/complete?x=1" },
+            { complete_url: "/api/upload/upl_9/complete#x" },
+            { complete_url: "/api/upload/upl_9/complete/" },
+            { complete_url: "//api.dosya.dev/api/upload/upl_9/complete" },
+            { complete_url: "https://api.dosya.dev//api/upload/upl_9/complete" },
+            { complete_url: "https://api.dosya.dev/api/upload/upl_9/%63omplete" },
+            { complete_url: "https://api.dosya.dev@attacker.example/api/upload/upl_9/complete" },
+            { complete_url: "https://api.dosya.dev.attacker.example/api/upload/upl_9/complete" },
+            { complete_url: 7 as unknown as string },
+            { complete_url: undefined as unknown as string },
+        ] as Partial<ResumableInfo>[]) {
+            plant("upl_9", bad);
+            expect(load(), JSON.stringify(bad)).toBeNull();
+        }
+    });
+
+    it("rejects URLs for one session under another session id (session-id / URL mismatch)", () => {
+        plant("upl_9", {});
+        // Same file, same destination, URLs untouched: only the id differs.
+        writeFileSync(`${filePath}.dosya-upload`, JSON.stringify({ ...makeSidecar(filePath, "upl_attacker", SIZE, resumable("upl_9"), DEST) }));
+        expect(load()).toBeNull();
+    });
+
+    it("rejects a session id that is not one the server issues", () => {
+        for (const id of ["", "sess_1", "upl_", "upl_9/../x", "upl_9?x", "upl_9#x", "upl_9%2f", "upl_a b", "../shares/lnk_1/revoke"]) {
+            plant(id, {});
+            expect(load(), JSON.stringify(id)).toBeNull();
+        }
+        plant("upl_9", {}, { session_id: 9 });
+        expect(load()).toBeNull();
+    });
+
+    it("rejects a session that names another workspace than the upload's", () => {
+        plant("upl_ws_2_AbC123", {});
+        expect(load()).toBeNull();
+        // The same shape for the right workspace, and the older id with no workspace, resume.
+        plant("upl_ws_1_AbC123", {});
+        expect(load()?.session_id).toBe("upl_ws_1_AbC123");
+        plant("upl_AbC123", {});
+        expect(load()?.session_id).toBe("upl_AbC123");
+    });
+
+    it("rejects a part plan that does not match the file", () => {
+        for (const bad of [
+            { total_parts: 0 },
+            { total_parts: 999 },           // far more parts than a 25-byte file has
+            { total_parts: 2 },
+            { total_parts: 4 },
+            { total_parts: 3.5 },
+            { total_parts: -3 },
+            { total_parts: "3" as unknown as number },
+            { part_size: 0, total_parts: 0 },
+            { part_size: -10 },
+            { part_size: 2.5, total_parts: 10 },
+            { part_size: "10" as unknown as number },
+            { part_size: null as unknown as number },
+            { part_size: 25, total_parts: 3 },
+        ] as Partial<ResumableInfo>[]) {
+            plant("upl_9", bad);
+            expect(load(), JSON.stringify(bad)).toBeNull();
+        }
+    });
+
+    it("accepts the plans the server makes, including one part for a small or empty file", () => {
+        plant("upl_9", { part_size: 25, total_parts: 1 });
+        expect(load()).not.toBeNull();
+        plant("upl_9", { part_size: 100, total_parts: 1 });
+        expect(load()).not.toBeNull();
+
+        // A zero-byte file under forced multipart is planned as ONE part
+        // (apps/api lib/upload/part-size.ts: max(1, ceil(size / partSize))).
+        writeFileSync(filePath, "");
+        writeFileSync(`${filePath}.dosya-upload`, JSON.stringify(makeSidecar(filePath, "upl_9", 0, { ...resumable("upl_9"), total_parts: 1 }, DEST)));
+        expect(loadUploadSession(filePath, 0, API_BASE, DEST)).not.toBeNull();
+        writeFileSync(`${filePath}.dosya-upload`, JSON.stringify(makeSidecar(filePath, "upl_9", 0, { ...resumable("upl_9"), total_parts: 0 }, DEST)));
+        expect(loadUploadSession(filePath, 0, API_BASE, DEST)).toBeNull();
+    });
+
+    it("resolves the absolute form against the configured API base, not a fixed host", () => {
+        const base = "http://localhost:4321";
+        const abs = (tail: string) => `${base}/api/upload/upl_9/${tail}`;
+        plant("upl_9", { part_upload_url: abs("part"), complete_url: abs("complete"), status_url: abs("status") });
+        expect(loadUploadSession(filePath, SIZE, base, DEST)?.session_id).toBe("upl_9");
+        expect(loadUploadSession(filePath, SIZE, `${base}/`, DEST)?.session_id).toBe("upl_9");
+        expect(loadUploadSession(filePath, SIZE, API_BASE, DEST)).toBeNull();
+    });
+});
+
+describe("sync upload: a resumed session the server does not know", () => {
+    it("drops the sidecar and starts over instead of failing on it every run", async () => {
+        // A session someone else opened, planted beside the file: well formed,
+        // right workspace, but the server answers 404 to this account.
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_ws_1_Theirs", SIZE, resumable("upl_ws_1_Theirs"), DEST));
+        const calls: string[] = [];
+        let inits = 0;
+        const reply = (data: unknown) => ({ ok: true, status: 200, headers: new Headers(), data });
+        const client = {
+            apiBase: API_BASE,
+            async get(path: string) {
+                calls.push(`GET ${path}`);
+                if (path.includes("upl_ws_1_Theirs")) throw new ApiError("Upload session not found", 404);
+                return { ok: true, session_id: path.split("/")[3], size_bytes: SIZE, part_size: 10, total_parts: 3, uploaded_parts: [] };
+            },
+            async request(path: string, init: { method?: string }) {
+                calls.push(`${init.method} ${path}`);
+                if (path === "/api/upload/init") {
+                    const id = `upl_ws_1_Fresh${++inits}`;
+                    return reply({ ok: true, session_id: id, upload_url: `/api/upload/${id}`, resumable: resumable(id) });
+                }
+                if (path.endsWith("/complete")) return reply({ ok: true, file: { id: "file_1", name: "big.bin", size_bytes: SIZE, version: 1, created_at: 5 } });
+                return reply({ ok: true, part_number: Number(path.split("/").pop()), etag: "t" });
+            },
+        };
+
+        const res = await new SyncRemote(client as never, "ws_1").uploadViaInit(filePath, DEST.file_name, SIZE, "application/octet-stream", DEST.folder_id, DEST.file_id);
+
+        expect(res.fileId).toBe("file_1");
+        expect(calls.filter(c => c.includes("upl_ws_1_Theirs"))).toEqual(["GET /api/upload/upl_ws_1_Theirs/status"]);
+        expect(calls.at(-1)).toBe("POST /api/upload/upl_ws_1_Fresh1/complete");
+    });
+});
+
+describe("uploadMultipart checks the server's record before sending bytes", () => {
+    function statusClient(status: Record<string, unknown>) {
+        const calls: string[] = [];
+        const client = {
+            async get(path: string) {
+                calls.push(`GET ${path}`);
+                return { ok: true, status: "uploading", size_bytes: SIZE, part_size: 10, total_parts: 3, bytes_uploaded: 0, uploaded_parts: [], has_multipart: true, ...status };
+            },
+            async request(path: string, init: { method?: string }) {
+                calls.push(`${init.method} ${path}`);
+                const n = Number(path.split("/").pop());
+                return { ok: true, status: 200, headers: new Headers(), data: { ok: true, part_number: n, etag: `t${n}`, file: { id: "file_1", name: "payload.bin", size_bytes: SIZE, version: 1 } } };
+            },
+        };
+        return { client, calls };
+    }
+    const run = (client: unknown) => uploadMultipart({
+        client: client as never, filePath, size: SIZE, sessionId: "upl_1", resumable: resumable(), concurrency: 1, bar: null,
+    });
+
+    it("stops with nothing sent when the status is for another session", async () => {
+        const { client, calls } = statusClient({ session_id: "upl_other" });
+        await expect(run(client)).rejects.toBeInstanceOf(UploadSessionMismatchError);
+        expect(calls).toEqual(["GET /api/upload/upl_1/status"]);
+    });
+
+    it("stops with nothing sent when the server's size or part plan differs", async () => {
+        for (const status of [{ size_bytes: SIZE + 1 }, { part_size: 5 }, { total_parts: 5 }]) {
+            const { client, calls } = statusClient({ session_id: "upl_1", ...status });
+            await expect(run(client), JSON.stringify(status)).rejects.toBeInstanceOf(UploadSessionMismatchError);
+            expect(calls).toHaveLength(1);
+        }
+    });
+
+    it("uploads when the status agrees, and when an older server omits the fields", async () => {
+        const agree = statusClient({ session_id: "upl_1" });
+        await run(agree.client);
+        expect(agree.calls.filter(c => c.startsWith("PUT"))).toHaveLength(3);
+        expect(agree.calls.at(-1)).toBe("POST /api/upload/upl_1/complete");
+
+        const older = statusClient({ size_bytes: undefined, part_size: null, total_parts: null });
+        await run(older.client);
+        expect(older.calls.at(-1)).toBe("POST /api/upload/upl_1/complete");
+    });
+});
+
+describe("sync upload falls back to a fresh session", () => {
+    /** A DosyaClient stand-in for SyncRemote: one resumable session per init, and a status the test picks. */
+    function apiClient(statusFor: (sessionId: string) => Record<string, unknown>) {
+        const calls: string[] = [];
+        let inits = 0;
+        const reply = (data: unknown) => ({ ok: true, status: 200, headers: new Headers(), data });
+        const client = {
+            apiBase: API_BASE,
+            async get(path: string) {
+                calls.push(`GET ${path}`);
+                const id = path.split("/")[3];
+                return { ok: true, status: "uploading", bytes_uploaded: 0, uploaded_parts: [], has_multipart: true, ...statusFor(id) };
+            },
+            async request(path: string, init: { method?: string }) {
+                calls.push(`${init.method} ${path}`);
+                if (path === "/api/upload/init") {
+                    const id = `upl_ws_1_Fresh${++inits}`;
+                    return reply({ ok: true, session_id: id, upload_url: `/api/upload/${id}`, resumable: resumable(id) });
+                }
+                if (path.endsWith("/complete")) return reply({ ok: true, file: { id: "file_1", name: "big.bin", size_bytes: SIZE, version: 1, created_at: 5 } });
+                const n = Number(path.split("/").pop());
+                return reply({ ok: true, part_number: n, etag: `t${n}` });
+            },
+        };
+        return { client, calls, remote: new SyncRemote(client as never, "ws_1") };
+    }
+    const good = (id: string) => ({ session_id: id, size_bytes: SIZE, part_size: 10, total_parts: 3 });
+    const upload = (remote: SyncRemote) => remote.uploadViaInit(filePath, DEST.file_name, SIZE, "application/octet-stream", DEST.folder_id, DEST.file_id);
+
+    it("ignores a planted sidecar: no request reaches the planted path", async () => {
+        const planted = { ...resumable("upl_x"), total_parts: 0, complete_url: "/api/shares/lnk_VICTIM/revoke" };
+        writeFileSync(`${filePath}.dosya-upload`, JSON.stringify(makeSidecar(filePath, "upl_x", SIZE, planted, DEST)));
+        const { remote, calls } = apiClient(good);
+
+        const res = await upload(remote);
+
+        expect(res.fileId).toBe("file_1");
+        expect(calls.some(c => c.includes("/api/shares/"))).toBe(false);
+        expect(calls.some(c => c.includes("upl_x"))).toBe(false);
+        expect(calls[0]).toBe("POST /api/upload/init");
+        expect(calls.filter(c => c.startsWith("PUT /api/upload/upl_ws_1_Fresh1/part/"))).toHaveLength(3);
+        expect(calls.at(-1)).toBe("POST /api/upload/upl_ws_1_Fresh1/complete");
+        expect(existsSync(`${filePath}.dosya-upload`)).toBe(false);
+    });
+
+    it("resumes a legitimate sidecar without opening a new session", async () => {
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_ws_1_Mine", SIZE, resumable("upl_ws_1_Mine"), DEST));
+        const { remote, calls } = apiClient(id => ({ ...good(id), uploaded_parts: [1, 2] }));
+
+        await upload(remote);
+
+        expect(calls).toEqual([
+            "GET /api/upload/upl_ws_1_Mine/status",
+            "PUT /api/upload/upl_ws_1_Mine/part/3",
+            "POST /api/upload/upl_ws_1_Mine/complete",
+        ]);
+    });
+
+    it("drops a well-formed sidecar the server says is for a different upload, and starts over", async () => {
+        saveUploadSession(filePath, makeSidecar(filePath, "upl_ws_1_Stale", SIZE, resumable("upl_ws_1_Stale"), DEST));
+        // The server's record of that session is for a file of another size.
+        const { remote, calls } = apiClient(id => id === "upl_ws_1_Stale" ? { ...good(id), size_bytes: 9999 } : good(id));
+
+        const res = await upload(remote);
+
+        expect(res.fileId).toBe("file_1");
+        // Nothing but the status read ever went to the stale session.
+        expect(calls.filter(c => c.includes("upl_ws_1_Stale"))).toEqual(["GET /api/upload/upl_ws_1_Stale/status"]);
+        expect(calls.at(-1)).toBe("POST /api/upload/upl_ws_1_Fresh1/complete");
     });
 });
 

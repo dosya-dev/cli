@@ -6,6 +6,7 @@ import { debug } from "../output";
 import { SyncRemote, remoteFolderPaths, DEFAULT_SYNC_PARALLEL, UPLOAD_STREAM_THRESHOLD, type UploadItem } from "./remote";
 import { resolveRealWithinRoot, landsInExcluded, unsafeLocalPathReason, downloadToExclusiveTemp } from "./safe-path";
 import { pairExcludes } from "./config";
+import { sensitiveSyncPathReason, sensitiveRefusalMessage } from "./sensitive-sync";
 import { isPermanentSyncError, PERMANENT_HINT, type RefusedAction } from "./permanent";
 import { DELTA_MAX_BYTES } from "./chunker";
 import { Semaphore } from "../semaphore";
@@ -60,6 +61,14 @@ export interface SyncResults {
      * the same refused action is not planned and logged again every cycle.
      */
     permanentFailures: RefusedAction[];
+    /**
+     * Writes from the server refused because the local path is sensitive
+     * (see ./sensitive-sync.ts). Their remoteIds are ALSO in failedRemoteIds,
+     * so any previous record carries forward and no record is made for a file
+     * that was never written; the engine remembers these so the refusal is
+     * reported once, not every cycle.
+     */
+    refusedSensitive: { remoteId: string; path: string; reason: string }[];
 }
 
 /** One action that did not complete. `path` is the root-relative path it was for. */
@@ -219,6 +228,7 @@ export async function applyActions(
     const results: SyncResults = {
         uploadedNew: [], uploadedVersion: [], downloaded: [], movedLocal: [],
         deletedRemoteIds: [], failedRemoteIds: [], skippedWithheldIds: [], permanentFailures: [],
+        refusedSensitive: [],
     };
     /**
      * Record a failed upload/remote-delete. A 403 is reported with the hint
@@ -238,6 +248,25 @@ export async function applyActions(
     // The planner's exclude predicate, rebuilt here for the last-moment checks
     // against what is actually on disk (see landsInExcluded).
     const isExcluded = pairExcludes(pair);
+    /**
+     * Refuse a write from the server onto a sensitive local path, unless the
+     * pair opted in. `targets` are the root-relative paths the action would
+     * write; each is checked as spelled and as it resolves on disk. Returns
+     * true when the action was refused (and recorded as a failure).
+     */
+    const allowSensitive = pair.allowSensitive === true;
+    const refusedAsSensitive = (action: string, reportPath: string, remoteId: string, targets: string[]): boolean => {
+        if (allowSensitive) return false;
+        for (const target of targets) {
+            const why = sensitiveSyncPathReason(root, target);
+            if (!why) continue;
+            results.failedRemoteIds.push(remoteId);
+            results.refusedSensitive.push({ remoteId, path: target, reason: why });
+            failures.push({ action: `${action} ${reportPath}`, path: reportPath, error: sensitiveRefusalMessage(target, why, pair.id) });
+            return true;
+        }
+        return false;
+    };
     const folderCache = new Map<string, string>(remoteFolderPaths(folders, pair.remoteFolderId));
     const cfg = await loadConfig();
     // Block-level delta upload is opt-in (config `sync_delta`) and capped.
@@ -501,6 +530,10 @@ export async function applyActions(
                     failures.push({ action: `download ${a.relPath}`, path: a.relPath, error: `refused: ${a.localPath} resolves to an excluded local path` });
                     return;
                 }
+                // A name that runs code or grants access when something reads
+                // it (.ssh/authorized_keys, .bashrc, .vscode/tasks.json) is
+                // written only for a pair that opted in.
+                if (refusedAsSensitive("download", a.relPath, a.remoteId, a.localPath === a.relPath ? [a.relPath] : [a.relPath, a.localPath])) return;
                 let tmp: string | null = null;
                 // Abort only a transfer that stopped, never a slow one (see ../stall.ts).
                 const stall = new StallTimer();
@@ -553,6 +586,9 @@ export async function applyActions(
                     failures.push({ action: `conflict ${a.relPath}`, path: a.relPath, error: `refused: ${unsafeLocalPathReason(keepPath)} (${keepPath})` });
                     continue;
                 }
+                // Checked before the local copy is renamed aside: a refused
+                // pull must leave the local file exactly where it is.
+                if (refusedAsSensitive("conflict", a.relPath, a.remoteId, [a.relPath])) continue;
                 if (existsSync(orig)) {
                     renameSync(orig, uniqueConflictPath(root, keepPath));
                 }
@@ -626,6 +662,9 @@ export async function applyActions(
                 failures.push({ action: `move-local ${a.fromPath}`, path: a.fromPath, error: `refused: ${a.toPath} resolves to an excluded local path` });
                 continue;
             }
+            // A server rename must not move a local file onto a sensitive
+            // name either: `notes.txt` renamed to `.bashrc` is the same plant.
+            if (refusedAsSensitive("move-local", a.fromPath, a.remoteId, [a.toPath])) continue;
             // Never rename over a different file. The planner only checks its
             // own scan, which leaves out ignored files and compares paths by
             // exact case, so a remote rename to `SECRET.TXT` reached here with

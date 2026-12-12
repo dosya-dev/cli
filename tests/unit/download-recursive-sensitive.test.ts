@@ -35,7 +35,111 @@ describe("sensitiveDownloadPathReason", () => {
         }
     });
 
+    // Bounty report 2026-12-11: names that run or configure code when read,
+    // which the first list let through.
+    it("flags the names the 2026-12-11 report planted", () => {
+        for (const p of [
+            ".bash_aliases",
+            ".config/git/config",
+            ".config/fish/config.fish",
+            ".config/fish/conf.d/x.fish",
+            ".config/fish/functions/ls.fish",
+            ".vimrc",
+            ".config/nvim/init.lua",
+            ".config/nvim/lua/plugins/x.lua",
+            ".vim/plugin/x.vim",
+            ".vim/autoload/x.vim",
+            ".tmux.conf",
+            ".config/systemd/user/x.service",
+            ".dosya/sync/config.json",
+            ".dosya/config.json",
+        ]) {
+            expect(sensitiveDownloadPathReason(p), p).not.toBeNull();
+        }
+    });
+
+    it("flags the sibling names found in the audit", () => {
+        for (const p of [
+            // shell startup and environment
+            ".bash_login", ".bash_logout", ".bash_completion", ".zshenv", ".zprofile", ".zlogin",
+            ".login", ".logout", ".kshrc", ".inputrc", ".pam_environment", ".direnvrc",
+            ".bashrc.d/x.sh", ".oh-my-zsh/custom/x.zsh",
+            // graphical session
+            ".xinitrc", ".xprofile", ".xsession", ".xsessionrc",
+            // configuration and data homes
+            ".config/environment.d/x.conf", ".config/gh/hosts.yml", ".config/tmux/tmux.conf",
+            ".config/i3/config", ".config/powershell/profile.ps1",
+            ".local/share/applications/x.desktop", ".local/bin/git", ".local/share/systemd/user/x.service",
+            "AppData/Roaming/Code/User/tasks.json",
+            // editors, agents, debuggers, REPLs
+            ".gvimrc", ".exrc", ".emacs", ".emacs.d/init.el", ".screenrc", ".tmux/plugins/x/x.tmux",
+            ".gdbinit", ".lldbinit", ".pdbrc", ".Rprofile", ".irbrc", ".pryrc", ".psqlrc", ".sqliterc", ".my.cnf",
+            ".claude/settings.json", ".cursor/mcp.json", ".zed/tasks.json", ".fleet/run.json", ".vs/tasks.vs.json",
+            ".devcontainer/devcontainer.json", ".mcp.json",
+            // version control, package managers, credentials
+            ".git-credentials", ".netrc", "_netrc", ".pypirc", ".pydistutils.cfg", ".pip/pip.conf",
+            ".curlrc", ".wgetrc", ".yarnrc", ".yarnrc.yml", ".yarn/releases/yarn.cjs", ".pnpmfile.cjs", ".bunfig.toml",
+            ".cargo/config", ".cargo/config.toml", ".gradle/init.d/x.gradle", ".m2/settings.xml",
+            ".mvn/extensions.xml", ".bundle/config",
+            // login grants
+            ".rhosts", ".shosts", ".k5login", ".forward",
+            // macOS
+            "Library/LaunchDaemons/x.plist", "Library/Application Support/Code/User/tasks.json",
+            "Library/Preferences/com.apple.Terminal.plist", "Library/Services/x.workflow/Contents/document.wflow",
+            // PowerShell
+            "Documents/PowerShell/profile.ps1", "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+            "Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+            "Documents/PowerShell/Modules/x/x.psm1",
+        ]) {
+            expect(sensitiveDownloadPathReason(p), p).not.toBeNull();
+        }
+    });
+
+    it("matches the new names at any depth, in any case, and through Windows aliases", () => {
+        for (const p of [
+            "backup/home/.bash_aliases",
+            "a/b/.config/git/config",
+            "a/b/.VIM/plugin/x.vim",
+            ".BASH_ALIASES",
+            ".Config/Git/config",
+            ".VIMRC",
+            ".TMUX.CONF",
+            ".Dosya/config.json",
+            ".tmux.conf.",
+            ".vimrc ",
+            ".bash_aliases::$DATA",
+            ".bashrc.::$DATA",
+            ".config./git/config",
+            ".dosya:x/config.json",
+            ".config\\git\\config",
+        ]) {
+            expect(sensitiveDownloadPathReason(p), p).not.toBeNull();
+        }
+    });
+
     it("leaves ordinary files and lookalikes alone", () => {
+        for (const p of [
+            "notes/vimrc.txt",
+            "dotfiles-readme/bash_aliases",
+            "config/git/config",
+            "local/bin/tool",
+            "docs/tmux.conf.example",
+            "Library/Books/a.epub",
+            "library/scripts.md",
+            "powershell/build.ps1",
+            "scripts/profile.ps1.txt",
+            "my.cnf",
+            "project/.eslintrc",
+            "project/.prettierrc",
+            "project/.editorconfig",
+            "project/.github/workflows/ci.yml",
+            ".hidden",
+        ]) {
+            expect(sensitiveDownloadPathReason(p), p).toBeNull();
+        }
+    });
+
+    it("leaves the original ordinary names alone", () => {
         for (const p of [
             "report.pdf",
             ".env",

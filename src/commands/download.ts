@@ -27,8 +27,9 @@ Flags:
   --connections, -c <num>   Parallel connections (default: 8, max: 16)
   --force, -f               Overwrite an existing file without asking
       --allow-sensitive     With --recursive, also write paths that can run code or
-                            grant access (.git/, .ssh/, .vscode/, shell rc files,
-                            autostart folders). Refused by default.
+                            grant access (.git/, .ssh/, .vscode/, .config/, shell,
+                            editor and tool rc files, autostart folders). Refused
+                            by default.
       --no-verify           Skip the ETag content-integrity check
   --workspace, -w <id>      Workspace for path lookups
   --key, -k <key>           API key override

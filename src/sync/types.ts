@@ -14,6 +14,13 @@ export interface SyncPair {
     pollIntervalMs: number;
     /** Stay on the root's filesystem (skip mounts + pseudo-fs). For disk backups. */
     oneFileSystem?: boolean;
+    /**
+     * Also write paths from the server that can run code or grant access
+     * (.ssh/, .vscode/, shell rc files, ...). Off unless the pair was added
+     * with --allow-sensitive or switched with `dosya sync allow-sensitive`;
+     * see ./sensitive-sync.ts.
+     */
+    allowSensitive?: boolean;
 }
 
 export interface SyncConfig {
@@ -47,12 +54,29 @@ export interface PermanentFailure {
     local: { size: number; mtimeMs: number } | null;
 }
 
+/**
+ * A write to a sensitive local path that sync refused (see
+ * ./sensitive-sync.ts), with the server file's identity at the time. While
+ * the server file is unchanged the refusal is not reported again.
+ */
+export interface SensitiveRefusal {
+    /** The root-relative local path that was not written. */
+    path: string;
+    reason: string;
+    remoteUpdatedAt: number;
+    remoteSize: number;
+    remoteVersion: number;
+    refusedAt: number;
+}
+
 export interface SyncPairState {
     pairId: string;
     lastFullSyncAt: number;
     files: Record<string, SyncFileRecord>;   // keyed by remoteId
     folders: Record<string, { remoteId: string }>;   // keyed by relPath
     permanentFailures: Record<string, PermanentFailure>;   // keyed by relPath
+    /** Keyed by remoteId. Absent in state written before 2026-12-12. */
+    sensitiveRefusals?: Record<string, SensitiveRefusal>;
 }
 
 /** A remote file, path-resolved relative to the pair's remote root. */

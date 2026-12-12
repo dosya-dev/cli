@@ -7,11 +7,12 @@ import { printTable, printJson, fatal, fatalError, log, warn, progressEnd, EXIT 
 import { isCompiledBinary } from "../runtime";
 import { confirm } from "../prompt";
 import { Resolver } from "../resolver";
-import { pairId, loadSyncConfig, saveSyncConfig, syncDir } from "../sync/config";
+import { pairId, loadSyncConfig, saveSyncConfig, syncDir, setPairAllowSensitive } from "../sync/config";
 import { loadState, removeState } from "../sync/state";
 import { runCycle, describeHeldBack } from "../sync/engine";
 import { cycleStatus, exitCodeForStatuses, perFileResults, type RunStatus } from "../sync/outcome";
 import { makeSyncReporter } from "../sync/progress";
+import { describeSkippedSensitive } from "../sync/sensitive-sync";
 import { watchPair } from "../sync/watch";
 import type { SyncPair, SyncMode, ConflictStrategy, SyncAction } from "../sync/types";
 
@@ -84,6 +85,7 @@ Usage:
   dosya sync run [pair-id] [--dry-run] [--allow-deletes]   Sync once
   dosya sync watch [pair-id] [--daemon]                    Sync continuously (--daemon = background)
   dosya sync stop                                          Stop the background watcher
+  dosya sync allow-sensitive <pair-id> [on|off]            Let a pair write sensitive paths
   dosya sync remove <pair-id> [--force]                    Remove a pair
 
 Add flags:
@@ -92,6 +94,18 @@ Add flags:
   --exclude <glob>    Ignore matching paths (repeatable)
   --one-file-system   Stay on the root's filesystem - skip mounts and pseudo-fs
                       (/proc, /sys, /dev, other disks). Use for whole-disk backups.
+  --allow-sensitive   Also write paths from the server that can run code or
+                      grant access on this computer (.ssh/, .git/, .vscode/,
+                      .config/, shell, editor and tool rc files, autostart
+                      folders). Refused by default: sync reports such a file
+                      once and then skips it. Local changes to these paths
+                      upload either way. Use it only when everyone who can
+                      write to the remote folder is trusted with this computer.
+                      For a pair that already exists:
+                        dosya sync allow-sensitive <pair-id>        turn it on
+                        dosya sync allow-sensitive <pair-id> off    turn it off
+                      Turning it on pulls the files refused so far on the next
+                      run. 'sync list' and 'sync status' show the setting.
 
 Run flags:
   --dry-run           Show the plan without changing anything
@@ -183,6 +197,7 @@ async function syncAdd(rest: string[], flags: Record<string, string>, multi: Rec
             excludes,
             pollIntervalMs: 15000,
             ...(flags["one-file-system"] !== undefined ? { oneFileSystem: true } : {}),
+            ...(flags["allow-sensitive"] !== undefined ? { allowSensitive: true } : {}),
         };
         cfg.pairs.push(pair);
         saveSyncConfig(cfg);
@@ -204,14 +219,16 @@ async function syncAdd(rest: string[], flags: Record<string, string>, multi: Rec
 
 function syncList(flags: Record<string, string>): void {
     const cfg = loadSyncConfig();
-    if (flags.json !== undefined) { printJson(cfg); return; }
+    // allowSensitive is always present in --json, also for pairs stored
+    // before the setting existed, so a script never has to treat "absent".
+    if (flags.json !== undefined) { printJson({ ...cfg, pairs: cfg.pairs.map(p => ({ ...p, allowSensitive: p.allowSensitive === true })) }); return; }
     if (cfg.pairs.length === 0) {
         log("No sync pairs. Add one: dosya sync add <local-dir> <ws_id:remote/path>");
         return;
     }
     printTable(
-        ["ID", "LOCAL", "MODE", "REMOTE"],
-        cfg.pairs.map(p => [p.id, p.local, p.syncMode, `${p.remoteWorkspaceId}:${p.remoteFolderId ?? ""}`]),
+        ["ID", "LOCAL", "MODE", "SENSITIVE", "REMOTE"],
+        cfg.pairs.map(p => [p.id, p.local, p.syncMode, p.allowSensitive === true ? "allowed" : "refused", `${p.remoteWorkspaceId}:${p.remoteFolderId ?? ""}`]),
     );
 }
 
@@ -225,6 +242,9 @@ function syncStatus(rest: string[], flags: Record<string, string>): void {
         const s = loadState(p.id);
         return {
             id: p.id, local: p.local, mode: p.syncMode,
+            allowSensitive: p.allowSensitive === true,
+            // Writes from the server currently refused as sensitive.
+            sensitiveRefused: Object.values(s.sensitiveRefusals ?? {}).map(r => r.path).sort(),
             tracked: Object.keys(s.files).length,
             lastSync: s.lastFullSyncAt ? new Date(s.lastFullSyncAt * 1000).toISOString() : null,
         };
@@ -236,8 +256,12 @@ function syncStatus(rest: string[], flags: Record<string, string>): void {
     }
     log(bgPid ? `Background sync: running (pid ${bgPid})` : "Background sync: not running");
     printTable(
-        ["ID", "LOCAL", "MODE", "TRACKED", "LAST SYNC"],
-        rows.map(r => [r.id, r.local, r.mode, String(r.tracked), r.lastSync ?? "never"]),
+        ["ID", "LOCAL", "MODE", "SENSITIVE", "TRACKED", "LAST SYNC"],
+        rows.map(r => [
+            r.id, r.local, r.mode,
+            r.allowSensitive ? "allowed" : r.sensitiveRefused.length > 0 ? `refused (${r.sensitiveRefused.length} skipped)` : "refused",
+            String(r.tracked), r.lastSync ?? "never",
+        ]),
     );
 }
 
@@ -271,12 +295,19 @@ async function syncRun(rest: string[], flags: Record<string, string>): Promise<v
             const heldJson = res.heldBack.count > 0
                 ? { held_back: { count: res.heldBack.count, reason: res.heldBack.reason, paths: res.heldBack.actions.map(a => a.relPath) } }
                 : {};
+            // Sensitive paths this pair does not write from the server: listed
+            // on every run, counted as a failure only the first time.
+            const skippedNote = describeSkippedSensitive(res.skippedSensitive, p.id);
+            if (skippedNote && flags.json === undefined) console.error(`[${p.id}] ${skippedNote}`);
+            const skippedJson = res.skippedSensitive.length > 0
+                ? { skipped_sensitive: res.skippedSensitive.map(s => ({ path: s.path, reason: s.reason })) }
+                : {};
             if (dryRun) {
                 if (flags.json === undefined) {
                     log(`[${p.id}] plan: ${res.plan.length} action(s)`);
                     for (const a of res.plan) log(`  ${a.kind}  ${describeAction(a)}`);
                 }
-                summary.push({ pair: p.id, plan: res.plan, ...heldJson });
+                summary.push({ pair: p.id, plan: res.plan, ...heldJson, ...skippedJson });
             } else {
                 const status = cycleStatus(res);
                 statuses.push(status);
@@ -290,6 +321,7 @@ async function syncRun(rest: string[], flags: Record<string, string>): Promise<v
                     // can tell exactly which files are safe on the server.
                     files: perFileResults(res.plan, res.failures),
                     ...heldJson,
+                    ...skippedJson,
                 });
             }
         }
@@ -318,6 +350,45 @@ async function syncWatch(rest: string[], flags: Record<string, string>): Promise
         fatal(rest[0] ? `No such pair: ${rest[0]}` : "No sync pairs configured. Add one with: dosya sync add", EXIT.USAGE);
     }
     await Promise.all(pairs.map(p => watchPair(client, p)));
+}
+
+/**
+ * `dosya sync allow-sensitive <pair-id> [on|off]`: switch an existing pair's
+ * allow-sensitive setting. Local only - no API call, no credentials needed.
+ * The recorded refusals are left in the state file: the engine ignores and
+ * drops them for a pair that allows sensitive paths, so the next cycle pulls
+ * what was refused, and turning the setting off again starts from a clean
+ * slate (anything still refused is reported once more).
+ */
+function syncAllowSensitive(rest: string[], flags: Record<string, string>): void {
+    const id = rest[0];
+    const word = (rest[1] ?? "on").toLowerCase();
+    if (!id || (word !== "on" && word !== "off") || rest.length > 2) {
+        fatal("Usage: dosya sync allow-sensitive <pair-id> [on|off]", EXIT.USAGE);
+    }
+    const allow = word === "on";
+
+    const cfg = loadSyncConfig();
+    const before = cfg.pairs.find(p => p.id === id)?.allowSensitive === true;
+    const pair = setPairAllowSensitive(cfg, id, allow);
+    if (!pair) fatal(`No such pair: ${id}. List pairs with: dosya sync list`, EXIT.USAGE);
+    if (before !== allow) saveSyncConfig(cfg);
+
+    if (flags.json !== undefined) {
+        printJson({ ok: true, pair: pair.id, allowSensitive: allow, changed: before !== allow });
+        return;
+    }
+    if (before === allow) {
+        log(`Pair ${pair.id} already ${allow ? "allows" : "refuses"} sensitive paths from the server.`);
+    } else if (allow) {
+        log(`Pair ${pair.id} now writes sensitive paths from the server (.ssh/, .vscode/, .config/, shell and tool rc files, ...).`);
+        log("Files refused so far are pulled on the next run. A running 'sync watch' must be restarted to pick this up.");
+        warn("anyone who can write to the remote folder can now place files that run code on this computer. "
+            + `Turn it off with: dosya sync allow-sensitive ${pair.id} off`);
+    } else {
+        log(`Pair ${pair.id} no longer writes sensitive paths from the server. Files already here stay, and local changes to them still upload.`);
+        log("A running 'sync watch' must be restarted to pick this up.");
+    }
 }
 
 async function syncRemove(rest: string[], flags: Record<string, string>): Promise<void> {
@@ -355,8 +426,9 @@ export async function sync(args: string[], flags: Record<string, string>, multi:
         case "run": return syncRun(rest, flags);
         case "watch": return syncWatch(rest, flags);
         case "stop": stopDaemon(flags); return;
+        case "allow-sensitive": syncAllowSensitive(rest, flags); return;
         case "remove": return syncRemove(rest, flags);
         default:
-            fatal(`Unknown subcommand: sync ${sub}. Usage: dosya sync add|list|status|run|watch|stop|remove`, EXIT.USAGE);
+            fatal(`Unknown subcommand: sync ${sub}. Usage: dosya sync add|list|status|run|watch|stop|allow-sensitive|remove`, EXIT.USAGE);
     }
 }

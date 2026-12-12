@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync, unlinkSync, renameSync, statSy
 import type { DosyaClient } from "./client";
 import type { FileProgress } from "./progress";
 import { debug } from "./output";
+import { ApiError } from "./errors";
 
 /**
  * Resumable multipart upload.
@@ -31,6 +32,8 @@ export interface UploadedFile {
 
 interface StatusResponse {
     ok: boolean;
+    /** The session the status is for; absent on older servers. */
+    session_id?: string;
     status: string;
     size_bytes: number;
     part_size: number | null;
@@ -104,20 +107,81 @@ function sameDestination(a: UploadDestination | undefined, b: UploadDestination)
 }
 
 /**
- * Whether a resume URL stays on the API's own origin.
- *
- * Resolved the same way the client will resolve it: a value that does not start
- * with "http" is a relative path on `apiBase`, anything else must share its
- * origin. This mirrors DosyaClient.request so the two cannot disagree about what
- * counts as same-origin.
+ * A session id as the server mints it: `upl_<workspace>_<random>`, or the
+ * older `upl_<random>`. Letters, digits, `_` and `-` only, so it can never
+ * carry a `/`, `.`, `%`, `?` or `#` into the URL it is placed in.
  */
-function sameOriginUrl(url: string, apiBase: string): boolean {
-    const resolved = url.startsWith("http") ? url : `${apiBase}${url}`;
-    try {
-        return new URL(resolved).origin === new URL(apiBase).origin;
-    } catch {
-        return false;
+const SESSION_ID_RE = /^upl_[A-Za-z0-9_-]+$/;
+
+/**
+ * The workspace a session id names (`upl_<workspace>_<random>`; the random
+ * half has no underscore), or null for the older `upl_<random>` shape.
+ * Mirrors workspaceOfSessionId on the server.
+ */
+function workspaceOfSessionId(id: string): string | null {
+    const rest = id.slice("upl_".length);
+    const cut = rest.lastIndexOf("_");
+    if (cut <= 0 || cut === rest.length - 1) return null;
+    return rest.slice(0, cut);
+}
+
+/**
+ * Whether `url` is exactly `expectedPath` on the API: that literal relative
+ * path, or the API base followed by it. The client resolves a relative path
+ * as `apiBase + path` and sends anything starting with "http" as given, so
+ * these are the only two spellings that reach the expected endpoint. The
+ * comparison is on the literal string, so nothing URL parsing would normalise
+ * (`..`, `%2e`, a doubled slash, a backslash, a query) can pass, and a URL on
+ * another origin never matches.
+ */
+function isSessionUrl(url: unknown, expectedPath: string, apiBase: string): boolean {
+    if (typeof url !== "string") return false;
+    return url === expectedPath || url === `${apiBase.replace(/\/$/, "")}${expectedPath}`;
+}
+
+/** The part count the server plans for a file (lib/upload/part-size.ts): at least one. */
+function expectedTotalParts(size: number, partSize: number): number {
+    return Math.max(1, Math.ceil(size / partSize));
+}
+
+/**
+ * Why a sidecar's resume state does not describe an upload session for this
+ * file, or null when it does.
+ *
+ * Same-origin alone is not enough: the complete call is an authenticated POST
+ * and the part calls are authenticated PUTs carrying the file's bytes, so a
+ * planted sidecar with `total_parts: 0` and `complete_url` set to any other
+ * API path made the CLI POST there with the user's key (bounty report
+ * 2026-12-12). The state is therefore bound to the one session it names:
+ *
+ * - the session id has the server's shape and, when it names a workspace, it
+ *   is the workspace this upload is going to;
+ * - each URL is exactly that session's endpoint, as upload/init returns it:
+ *   `/api/upload/<id>/part`, `/complete` and `/status`. Parts go through the
+ *   API too (there are no presigned part URLs), so nothing else is valid;
+ * - the part plan matches the file: a positive whole part size, and exactly
+ *   the number of parts that size gives for this file.
+ */
+function resumeStateProblem(sidecar: UploadSidecar, size: number, apiBase: string, dest: UploadDestination): string | null {
+    const id = sidecar.session_id;
+    if (typeof id !== "string" || !SESSION_ID_RE.test(id)) return "the session id is not one the server issues";
+    const ws = workspaceOfSessionId(id);
+    if (ws !== null && ws !== dest.workspace_id) return "the session belongs to another workspace";
+
+    const r = sidecar.resumable;
+    if (!r || typeof r !== "object") return "it has no resume state";
+    const base = `/api/upload/${id}`;
+    if (!isSessionUrl(r.part_upload_url, `${base}/part`, apiBase)
+        || !isSessionUrl(r.status_url, `${base}/status`, apiBase)
+        || !isSessionUrl(r.complete_url, `${base}/complete`, apiBase)) {
+        return `a resume URL is not this session's endpoint on ${apiBase}`;
     }
+
+    if (!Number.isSafeInteger(r.part_size) || r.part_size <= 0) return "the part size is not a positive whole number";
+    if (!Number.isSafeInteger(r.total_parts) || r.total_parts !== expectedTotalParts(size, r.part_size)) {
+        return "the part count does not match the file size";
+    }
+    return null;
 }
 
 /**
@@ -126,13 +190,13 @@ function sameOriginUrl(url: string, apiBase: string): boolean {
  * Size and mtime must both match - resuming against edited content would
  * assemble a corrupt object from parts of two different files.
  *
- * The resume URLs are also pinned to `apiBase`. A sidecar is a plain file in the
- * target's directory, so a lower-privileged local user who can write that
- * directory - but cannot read the target - could plant one pointing the part,
- * status and complete URLs at a server they control. Trusting those would make
- * the CLI open the target with the victim's authority and stream its bytes to
- * the attacker. The server only ever issues relative `/api/upload/...` URLs, so
- * anything off-origin is forged and the whole sidecar is refused.
+ * A sidecar is a plain file in the target's directory, so anyone who can write
+ * that directory - a lower-privileged local user, a collaborator on a shared
+ * folder - can plant one. Nothing in it is trusted beyond what
+ * resumeStateProblem can tie to this file and to one upload session: URLs off
+ * the API's origin would stream the file to another server, and URLs on it
+ * but outside the session would make the CLI call another endpoint with the
+ * user's key. A sidecar that fails is ignored and the upload starts fresh.
  */
 export function loadUploadSession(filePath: string, size: number, apiBase: string, dest: UploadDestination): UploadSidecar | null {
     const p = sidecarPath(filePath);
@@ -152,11 +216,9 @@ export function loadUploadSession(filePath: string, size: number, apiBase: strin
             debug(`Ignoring upload sidecar for ${filePath}: it resumes an upload to a different destination`);
             return null;
         }
-        const r = sidecar.resumable;
-        if (!r || !sameOriginUrl(r.part_upload_url, apiBase)
-            || !sameOriginUrl(r.status_url, apiBase)
-            || !sameOriginUrl(r.complete_url, apiBase)) {
-            debug(`Refusing upload sidecar for ${filePath}: resume URL is not on ${apiBase}`);
+        const problem = resumeStateProblem(sidecar, size, apiBase, dest);
+        if (problem) {
+            debug(`Refusing upload sidecar for ${filePath}: ${problem}`);
             return null;
         }
         return sidecar;
@@ -242,6 +304,34 @@ export interface MultipartOptions {
      * suppressed like the batch path - otherwise every big file spams activity.
      */
     headers?: Record<string, string>;
+    /**
+     * The session came from a sidecar, not from an init this run made. A 404
+     * from its status read then means the server has no such session for
+     * this account (expired, or opened by someone else and planted here), and
+     * the upload stops before any byte is sent to it.
+     */
+    resumed?: boolean;
+}
+
+/**
+ * The server's status for a resumed session describes a different upload than
+ * the resume state does. Nothing has been sent when this is thrown; the caller
+ * drops the sidecar and starts a fresh session.
+ */
+export class UploadSessionMismatchError extends Error {
+    constructor(what: string) {
+        super(`The saved upload session does not match the server's record (${what})`);
+        this.name = "UploadSessionMismatchError";
+    }
+}
+
+/** What in a status response contradicts the session being resumed, or null. Absent fields are not compared. */
+function statusMismatch(status: StatusResponse, sessionId: string, size: number, partSize: number, totalParts: number): string | null {
+    if (typeof status.session_id === "string" && status.session_id !== sessionId) return "session id";
+    if (typeof status.size_bytes === "number" && status.size_bytes !== size) return "file size";
+    if (typeof status.part_size === "number" && status.part_size !== partSize) return "part size";
+    if (typeof status.total_parts === "number" && status.total_parts !== totalParts) return "part count";
+    return null;
 }
 
 /**
@@ -258,8 +348,12 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
 
     // Ask the server which parts it already has
     let uploaded = new Set<number>();
+    let mismatch: string | null = null;
     try {
         const status = await client.get<StatusResponse>(resumable.status_url);
+        // Before any byte is sent: the server's own record of this session
+        // must be for this file and this part plan.
+        mismatch = statusMismatch(status, opts.sessionId, size, partSize, totalParts);
         uploaded = new Set(status.uploaded_parts ?? []);
         if (uploaded.size > 0) {
             debug(`Resuming upload: ${uploaded.size}/${totalParts} parts already stored`);
@@ -268,7 +362,9 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
     } catch (err) {
         // A missing/expired session just means we start from part 1
         debug(`Could not read upload status: ${(err as Error).message}`);
+        if (opts.resumed && err instanceof ApiError && err.status === 404) mismatch = "the server has no such session for this account";
     }
+    if (mismatch) throw new UploadSessionMismatchError(mismatch);
 
     const missing: number[] = [];
     for (let n = 1; n <= totalParts; n++) {

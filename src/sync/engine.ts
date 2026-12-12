@@ -7,8 +7,9 @@ import { SyncRemote, buildRemotePaths } from "./remote";
 import { reconcilePlan, type HoldReason, type ReconcilePlan } from "./reconcile";
 import { applyActions, type SyncFailure, type SyncResults } from "./executor";
 import { recordPermanentFailures, suppressPermanentFailures } from "./permanent";
+import { gateSensitiveWrites, type SensitiveSkip } from "./sensitive-sync";
 import { debug } from "../output";
-import type { SyncPair, SyncPairState, SyncFileRecord, RemoteFile, SyncAction, SyncProgressFn, PermanentFailure } from "./types";
+import type { SyncPair, SyncPairState, SyncFileRecord, RemoteFile, SyncAction, SyncProgressFn, PermanentFailure, SensitiveRefusal } from "./types";
 
 /**
  * Keep the records of deletions the safety valve held back. Neither state
@@ -22,6 +23,21 @@ function carryHeldBack(files: Record<string, SyncFileRecord>, prev: SyncPairStat
     for (const a of held) {
         const old = prev.files[a.remoteId];
         if (old && !files[a.remoteId]) files[a.remoteId] = old;
+    }
+}
+
+/**
+ * Put back the previous record (or the absence of one) for files whose write
+ * from the server was refused or skipped as sensitive. A state rebuilt from
+ * "what both sides look like now" would otherwise record the server's new
+ * version as synced over a local file that was never updated, and the next
+ * local edit would upload over it as if it had been seen.
+ */
+function restoreRefused(files: Record<string, SyncFileRecord>, prev: SyncPairState, remoteIds: Iterable<string>): void {
+    for (const id of remoteIds) {
+        const old = prev.files[id];
+        if (old) files[id] = old;
+        else delete files[id];
     }
 }
 
@@ -180,6 +196,12 @@ export interface CycleResult {
      * report the run as a clean no-op.
      */
     heldBack: { count: number; reason: HoldReason | null; actions: ReconcilePlan["heldBack"] };
+    /**
+     * Writes from the server left out because the local path is sensitive and
+     * the refusal was already reported (or, in a dry run, would be refused).
+     * Not failures: the pair is otherwise in sync. See ./sensitive-sync.ts.
+     */
+    skippedSensitive: SensitiveSkip[];
 }
 
 export interface CycleOptions {
@@ -260,13 +282,27 @@ export async function runCycle(
     // file - the reconciler plans it again every cycle, and without this the
     // watcher retried and logged each refusal forever.
     const gate = suppressPermanentFailures(planned, state.permanentFailures, scan.entries, opts.retryPermanent === true);
-    const actions = gate.actions;
     if (gate.suppressed.length > 0) {
         debug(`sync: ${gate.suppressed.length} path(s) skipped after an earlier permission refusal; 'dosya sync run' retries them`);
     }
 
+    // Leave out writes to sensitive local paths that were already refused and
+    // reported for this same server file. A first-time one stays in the plan:
+    // the executor refuses it and reports it. An explicit run does not retry
+    // these - the answer is this pair's own setting, not the server's.
+    const sens = gateSensitiveWrites(gate.actions, state.sensitiveRefusals ?? {}, remoteById, {
+        allow: pair.allowSensitive === true,
+        dryRun,
+    });
+    const actions = sens.actions;
+    const skippedSensitive = sens.skipped;
+    const skippedIds = [...new Set(skippedSensitive.map(s => s.remoteId))];
+    if (skippedSensitive.length > 0) {
+        debug(`sync: ${skippedSensitive.length} write(s) to sensitive local paths skipped (pair does not allow them)`);
+    }
+
     if (dryRun) {
-        return { plan: actions, applied: 0, conflicts: actions.filter(a => a.kind === "conflict").length, failures: [], heldBack };
+        return { plan: actions, applied: 0, conflicts: actions.filter(a => a.kind === "conflict").length, failures: [], heldBack, skippedSensitive };
     }
 
     // No actions → local and remote already agree. Persist state from the scan
@@ -276,8 +312,10 @@ export async function runCycle(
     if (actions.length === 0) {
         const next = buildState(pair.id, scan, remoteById, gate.permanent);
         carryHeldBack(next.files, state, plan.heldBack);
+        restoreRefused(next.files, state, skippedIds);
+        next.sensitiveRefusals = sens.carried;
         saveState(next);
-        return { plan: actions, applied: 0, conflicts: 0, failures: [], heldBack };
+        return { plan: actions, applied: 0, conflicts: 0, failures: [], heldBack, skippedSensitive };
     }
 
     onProgress?.({
@@ -295,11 +333,27 @@ export async function runCycle(
     // local file's identity so a later local change lifts them.
     const permanent = recordPermanentFailures(gate.permanent, result.results.permanentFailures, scan.entries, nowUnix());
 
+    // This cycle's sensitive refusals join the ones still standing, stamped
+    // with the server file's identity so a new version is reported afresh.
+    const sensitiveRefusals: Record<string, SensitiveRefusal> = { ...sens.carried };
+    for (const r of result.results.refusedSensitive) {
+        const rf = remoteById.get(r.remoteId);
+        if (!rf) continue;
+        sensitiveRefusals[r.remoteId] = {
+            path: r.path, reason: r.reason,
+            remoteUpdatedAt: rf.updatedAt, remoteSize: rf.size, remoteVersion: rf.version, refusedAt: nowUnix(),
+        };
+    }
+    // A skipped write is, for the state, a write that did not happen: keep
+    // the previous record exactly as a failed action does.
+    result.results.failedRemoteIds.push(...skippedIds);
+
     // Build the next state from what this cycle actually did - no second scan,
     // no second snapshot. See buildStateFromResults.
     const built = buildStateFromResults(pair.id, scan, remoteById, state, result.results, permanent);
     if (built) {
         carryHeldBack(built.files, state, plan.heldBack);
+        built.sensitiveRefusals = sensitiveRefusals;
         saveState(built);
     } else {
         // The server didn't return result timestamps (older API during rollout)
@@ -310,8 +364,10 @@ export async function runCycle(
         const remoteById2 = buildRemotePaths(snap2.files, snap2.folders, pair.remoteFolderId);
         const next = buildState(pair.id, scan2, remoteById2, permanent);
         carryHeldBack(next.files, state, plan.heldBack);
+        restoreRefused(next.files, state, [...skippedIds, ...result.results.refusedSensitive.map(r => r.remoteId)]);
+        next.sensitiveRefusals = sensitiveRefusals;
         saveState(next);
     }
 
-    return { plan: actions, applied: result.applied, conflicts: result.conflicts, failures: result.failures, heldBack };
+    return { plan: actions, applied: result.applied, conflicts: result.conflicts, failures: result.failures, heldBack, skippedSensitive };
 }

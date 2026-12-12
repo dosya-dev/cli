@@ -59,7 +59,7 @@ _dosya_completions() {
             return 0
             ;;
         sync)
-            COMPREPLY=( $(compgen -W "add list status run watch stop remove --mode --conflict --exclude --dry-run --allow-deletes --daemon --force -f --workspace -w --json -j --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "add list status run watch stop allow-sensitive remove --mode --conflict --exclude --dry-run --allow-deletes --daemon --force -f --workspace -w --json -j --help" -- "$cur") )
             return 0
             ;;
         download)
@@ -256,7 +256,7 @@ _dosya() {
                     ;;
                 sync)
                     _arguments \\
-                        '1:subcommand:(add list status run watch stop remove)' \\
+                        '1:subcommand:(add list status run watch stop allow-sensitive remove)' \\
                         '--mode[Sync mode]:mode:(two-way push push-safe pull pull-safe)' \\
                         '--conflict[Conflict strategy]:strategy:(last-write-wins keep-both)' \\
                         '--exclude[Ignore glob]:glob' \\
@@ -439,7 +439,7 @@ complete -c dosya -n '__fish_seen_subcommand_from search' -l workspace -s w -x -
 complete -c dosya -n '__fish_seen_subcommand_from search' -l type -x -a 'documents images videos' -d 'Filter kind'
 
 # sync subcommands + flags
-complete -c dosya -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from add list status run watch stop remove' -a 'add list status run watch stop remove' -d 'Sync action'
+complete -c dosya -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from add list status run watch stop allow-sensitive remove' -a 'add list status run watch stop allow-sensitive remove' -d 'Sync action'
 complete -c dosya -n '__fish_seen_subcommand_from sync' -l mode -x -a 'two-way push push-safe pull pull-safe' -d 'Sync mode'
 complete -c dosya -n '__fish_seen_subcommand_from sync' -l conflict -x -a 'last-write-wins keep-both' -d 'Conflict strategy'
 complete -c dosya -n '__fish_seen_subcommand_from sync' -l exclude -x -d 'Ignore glob'
