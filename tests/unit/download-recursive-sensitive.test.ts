@@ -78,7 +78,7 @@ describe("sensitiveDownloadPathReason", () => {
             ".devcontainer/devcontainer.json", ".mcp.json",
             // version control, package managers, credentials
             ".git-credentials", ".netrc", "_netrc", ".pypirc", ".pydistutils.cfg", ".pip/pip.conf",
-            ".curlrc", ".wgetrc", ".yarnrc", ".yarnrc.yml", ".yarn/releases/yarn.cjs", ".pnpmfile.cjs", ".bunfig.toml",
+            ".curlrc", ".wgetrc", ".yarnrc", ".yarnrc.yml", ".yarn/releases/yarn.cjs", ".pnpmfile.cjs", ".bunfig.toml", "bunfig.toml", "app/bunfig.toml",
             ".cargo/config", ".cargo/config.toml", ".gradle/init.d/x.gradle", ".m2/settings.xml",
             ".mvn/extensions.xml", ".bundle/config",
             // login grants
@@ -152,6 +152,16 @@ describe("sensitiveDownloadPathReason", () => {
         ]) {
             expect(sensitiveDownloadPathReason(p), p).toBeNull();
         }
+    });
+
+    it("judges a folder that is itself an auto-loaded run when asked to", () => {
+        for (const p of ["PowerShell/Modules", "Documents/PowerShell/Modules", "Library/LaunchAgents", "Start Menu/Programs/Startup"]) {
+            expect(sensitiveDownloadPathReason(p, { directory: true }), p).not.toBeNull();
+            // As a file name the run is not above it, so it stays allowed.
+            expect(sensitiveDownloadPathReason(p), p).toBeNull();
+        }
+        expect(sensitiveDownloadPathReason("PowerShell", { directory: true })).toBeNull();
+        expect(sensitiveDownloadPathReason("Library", { directory: true })).toBeNull();
     });
 });
 

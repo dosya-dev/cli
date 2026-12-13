@@ -26,10 +26,10 @@ Flags:
   --zip                     Download several files as one server-built zip
   --connections, -c <num>   Parallel connections (default: 8, max: 16)
   --force, -f               Overwrite an existing file without asking
-      --allow-sensitive     With --recursive, also write paths that can run code or
-                            grant access (.git/, .ssh/, .vscode/, .config/, shell,
-                            editor and tool rc files, autostart folders). Refused
-                            by default.
+      --allow-sensitive     Also write names that can run code or grant access
+                            (.git/, .ssh/, .vscode/, .config/, shell, editor and
+                            tool rc files, autostart folders). Refused by default,
+                            for one file and for --recursive.
       --no-verify           Skip the ETag content-integrity check
   --workspace, -w <id>      Workspace for path lookups
   --key, -k <key>           API key override
@@ -966,6 +966,14 @@ export async function download(args: string[], flags: Record<string, string>): P
         const intoDir = (dir: string): string => {
             const full = resolveRealWithinRoot(dir, meta.name);
             if (!full) fatal(`Server returned an unsafe file name: ${JSON.stringify(meta.name)} (${unsafeLocalPathReason(meta.name)})`, EXIT.ERROR);
+            // Same opt-in as --recursive: whoever can name a file in the
+            // workspace picks this name, and a new `.envrc` or `.npmrc` never
+            // trips the overwrite prompt below. An explicit `--output FILE`
+            // is the user's own choice and skips this. See sync/sensitive-path.ts.
+            if (flags["allow-sensitive"] === undefined) {
+                const why = sensitiveDownloadPathReason(meta.name);
+                if (why) fatal(`Refusing to write ${JSON.stringify(meta.name)} because ${why}. Use --allow-sensitive, or name the file yourself with --output <file>.`, EXIT.ERROR);
+            }
             return full!;
         };
         if (outFlag) {

@@ -133,6 +133,9 @@ const SENSITIVE_FILES = new Set([
     ".yarnrc.yml",
     ".pnpmfile.cjs",
     ".bunfig.toml",
+    // Bun's per-project config: its `preload` list runs code before every
+    // `bun run` and `bun test` in the folder.
+    "bunfig.toml",
     ".pypirc",
     ".pydistutils.cfg",
     ".netrc",
@@ -186,8 +189,14 @@ function normalizeSegment(seg: string): string {
 /**
  * Why `relPath` (forward-slash separated, relative to the download root) is a
  * sensitive destination, or null when it is not.
+ *
+ * `directory: true` judges a folder about to be created rather than a file:
+ * a folder that IS one of the auto-loaded runs (`PowerShell/Modules`) counts,
+ * where for a file the run must be above it (a file named `Modules` is not a
+ * module). The desktop sync engine creates empty remote folders and copies
+ * this module (apps/desktop/src/main/sync/sensitive-path.ts).
  */
-export function sensitiveDownloadPathReason(relPath: string): string | null {
+export function sensitiveDownloadPathReason(relPath: string, opts: { directory?: boolean } = {}): string | null {
     const segs = relPath.split(/[\\/]+/).filter(s => s.length > 0).map(normalizeSegment);
     if (segs.length === 0) return null;
 
@@ -202,7 +211,7 @@ export function sensitiveDownloadPathReason(relPath: string): string | null {
         return `${last} runs or configures code when it is read`;
     }
     for (const run of SENSITIVE_RUNS) {
-        for (let i = 0; i + run.length <= segs.length - 1; i++) {
+        for (let i = 0; i + run.length <= (opts.directory ? segs.length : segs.length - 1); i++) {
             if (run.every((r, j) => segs[i + j] === r)) return `it is inside a folder that is loaded automatically (${run.join("/")})`;
         }
     }
