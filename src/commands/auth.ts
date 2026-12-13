@@ -1,4 +1,4 @@
-import { updateConfig, deleteConfig, loadConfig, resolveApiBase, getConfigPath, DEFAULT_API_BASE } from "../config";
+import { updateConfig, deleteConfig, loadConfig, resolveApiBase, getConfigPath, DEFAULT_API_BASE, storedKeyBaseProblem } from "../config";
 import { insecureApiBaseReason } from "../api-base";
 import { createClient, AuthError } from "../client";
 import { fatal, fatalError, log, warn, EXIT } from "../output";
@@ -190,6 +190,8 @@ export async function logout(flags: Record<string, string> = {}): Promise<void> 
         return;
     }
 
+    const baseProblem = storedKeyBaseProblem(config);
+    if (baseProblem) fatal(baseProblem, EXIT.AUTH);
     const client = createClient(resolveApiBase(config), storedKey);
 
     try {

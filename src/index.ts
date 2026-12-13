@@ -59,7 +59,9 @@ Global flags:
 
 Environment variables:
   DOSYA_API_KEY        API key (same as --key)
-  DOSYA_API_BASE       API base URL (default: https://api.dosya.dev)
+  DOSYA_API_BASE       API base URL (default: https://api.dosya.dev). A key saved
+                       by 'dosya auth login' is only sent to the host it was
+                       saved for; for another host, pair this with DOSYA_API_KEY
   NO_COLOR             Disable colors and unicode (same as --no-color)
 
 Exit codes:

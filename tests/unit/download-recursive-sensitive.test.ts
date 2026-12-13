@@ -95,6 +95,25 @@ describe("sensitiveDownloadPathReason", () => {
         }
     });
 
+    // Bounty report 2026-12-13 (ct_eV9b): HFS+ ignores zero-width and bidi
+    // controls, so `.vscode\u200B/tasks.json` lands in the real `.vscode`.
+    it("sees through Unicode ignorable characters", () => {
+        for (const p of [
+            ".vscode\u200B/tasks.json",
+            ".vscode\u202E/tasks.json",
+            ".husky\u200B/pre-commit",
+            ".claude\u200B/settings.json",
+            ".npmrc\u200B",
+            "\uFEFF.bashrc",
+            ".ss\u00ADh/authorized_keys",
+            ".bashrc.\u200B",
+            "Documents/Power\u2060Shell/Modules/x/x.psm1",
+        ]) {
+            expect(sensitiveDownloadPathReason(p), JSON.stringify(p)).not.toBeNull();
+        }
+        expect(sensitiveDownloadPathReason("notes\u200B.txt")).toBeNull();
+    });
+
     it("matches the new names at any depth, in any case, and through Windows aliases", () => {
         for (const p of [
             "backup/home/.bash_aliases",

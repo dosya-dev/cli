@@ -134,17 +134,54 @@ export function resolveApiBase(config: DosyaConfig | null): string {
     return process.env.DOSYA_API_BASE ?? config?.api_base ?? DEFAULT_API_BASE;
 }
 
+function originOf(base: string): string {
+    try {
+        return new URL(base).origin;
+    } catch {
+        return base;
+    }
+}
+
+/**
+ * Why the key stored in the config file may not go to `resolveApiBase()`, or
+ * null when it may. The stored key was saved together with `api_base` by
+ * `dosya auth login`, and it is only ever sent back there: DOSYA_API_BASE
+ * alone cannot point it somewhere else (security report 2026-12-13, ct_PpEl:
+ * Bun loaded DOSYA_API_BASE from a cloned repo's .env, and `dosya whoami`
+ * sent the stored key to the repo author's host). A key given with --key or
+ * DOSYA_API_KEY travels with whatever base the caller set alongside it.
+ */
+export function storedKeyBaseProblem(config: DosyaConfig | null): string | null {
+    const envBase = process.env.DOSYA_API_BASE;
+    if (!envBase) return null;
+    const savedBase = config?.api_base ?? DEFAULT_API_BASE;
+    if (originOf(envBase) === originOf(savedBase)) return null;
+    return `DOSYA_API_BASE is ${originOf(envBase)}, but your stored API key belongs to ${originOf(savedBase)}, ` +
+        "and it is only sent there.\n" +
+        `  To use ${originOf(envBase)}: dosya auth login --api ${envBase}\n` +
+        "  or give that host its own key with DOSYA_API_KEY. Otherwise unset DOSYA_API_BASE.";
+}
+
 /**
  * Get config or exit with error if not authenticated.
  * Precedence: --key flag > DOSYA_API_KEY env > config file.
  */
 export async function requireAuth(flagKey?: string): Promise<{ apiKey: string; apiBase: string; config: DosyaConfig | null }> {
     const config = await loadConfig();
-    const apiKey = (flagKey || undefined) ?? process.env.DOSYA_API_KEY ?? config?.api_key;
+    const givenKey = (flagKey || undefined) ?? process.env.DOSYA_API_KEY;
+    const apiKey = givenKey ?? config?.api_key;
 
     if (!apiKey) {
         console.error("Not authenticated. Run: dosya auth login");
         process.exit(EXIT.AUTH);
+    }
+
+    if (givenKey === undefined) {
+        const problem = storedKeyBaseProblem(config);
+        if (problem) {
+            console.error(`Error: ${problem}`);
+            process.exit(EXIT.AUTH);
+        }
     }
 
     return { apiKey, apiBase: resolveApiBase(config), config };

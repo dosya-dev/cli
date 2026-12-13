@@ -180,10 +180,20 @@ const SENSITIVE_RUNS: ReadonlyArray<readonly string[]> = [
     ["library", "input methods"],
 ];
 
+/**
+ * Zero-width, joiner and bidi-control characters that HFS+ ignores when it
+ * compares names, so `.vscode\u200B` opens the real `.vscode` there (bounty
+ * report 2026-12-13, ct_eV9b). The server stores file names verbatim, so they
+ * are dropped before matching. Same set as the desktop's ignore-rules.ts
+ * IGNORABLE_CHARS, which guards `.git` the same way.
+ */
+const IGNORABLE_CHARS = /[\u00AD\u034F\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
 function normalizeSegment(seg: string): string {
-    // A `:stream` suffix first, then trailing dots and spaces, the order the
+    // Ignorable characters first (they may hide a trailing dot or a `:`),
+    // then a `:stream` suffix, then trailing dots and spaces, the order the
     // Win32 path layer drops them in (`.bashrc.::$DATA` opens `.bashrc`).
-    return seg.normalize("NFC").toLowerCase().replace(/:.*$/s, "").replace(/[. ]+$/, "");
+    return seg.replace(IGNORABLE_CHARS, "").normalize("NFC").toLowerCase().replace(/:.*$/s, "").replace(/[. ]+$/, "");
 }
 
 /**
