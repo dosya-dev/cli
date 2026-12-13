@@ -1,7 +1,10 @@
+import { stat } from "fs/promises";
 import { nowUnix } from "@dosya-dev/shared";
 import { DosyaClient } from "../client";
-import { pairExcludes } from "./config";
+import { pairExcludes, foldForMatch, probeCaseInsensitive, CASE_INSENSITIVE_FS } from "./config";
+import { sha256File } from "./hash";
 import { loadState, saveState } from "./state";
+import { join } from "path";
 import { scanLocal, type ScanResult } from "./scan";
 import { SyncRemote, buildRemotePaths } from "./remote";
 import { reconcilePlan, type HoldReason, type ReconcilePlan } from "./reconcile";
@@ -51,16 +54,18 @@ function buildState(
     scan: ScanResult,
     remoteById: Map<string, RemoteFile>,
     permanentFailures: Record<string, PermanentFailure>,
+    keepLocalPath: Map<string, string> = new Map(),
 ): SyncPairState {
     const files: Record<string, SyncFileRecord> = {};
     const now = nowUnix();
     for (const r of remoteById.values()) {
-        const l = scan.entries.get(r.relPath);
+        const localPath = keepLocalPath.get(r.id) ?? r.relPath;
+        const l = scan.entries.get(localPath);
         if (l && !l.isDir) {
             files[r.id] = {
                 remoteId: r.id, remoteName: r.name, remoteFolderId: r.folderId,
                 remoteSize: r.size, remoteUpdatedAt: r.updatedAt, remoteVersion: r.version,
-                localPath: r.relPath, localSize: l.size, localMtimeMs: l.mtimeMs, syncedAt: now,
+                localPath, localSize: l.size, localMtimeMs: l.mtimeMs, syncedAt: now,
             };
         }
     }
@@ -94,6 +99,7 @@ function buildStateFromResults(
     prev: SyncPairState,
     res: SyncResults,
     permanentFailures: Record<string, PermanentFailure>,
+    keepLocalPath: Map<string, string> = new Map(),
 ): SyncPairState | null {
     for (const u of res.uploadedNew) if (u.updatedAt === null) return null;
     for (const v of res.uploadedVersion) if (v.updatedAt === null) return null;
@@ -125,7 +131,8 @@ function buildStateFromResults(
         }
 
         const move = moved.get(r.id);
-        const localPath = move ? move.toPath : r.relPath;
+        // A push-mode pair keeps a server-renamed file at its local path.
+        const localPath = move ? move.toPath : keepLocalPath.get(r.id) ?? r.relPath;
         // The scan predates a local move, so look the entry up at the old path.
         const l = scan.entries.get(move ? move.fromPath : localPath);
         if (!l || l.isDir) continue; // not present locally (e.g. just deleted) → not synced
@@ -202,6 +209,14 @@ export interface CycleResult {
      * Not failures: the pair is otherwise in sync. See ./sensitive-sync.ts.
      */
     skippedSensitive: SensitiveSkip[];
+    /** Local paths that could not be read ("" = the root). Makes the run partial. */
+    unreadable: string[];
+    /**
+     * push / push-safe: files whose server copy changed while the local one
+     * did not. Not downloaded (the mode never does) and not absorbed either:
+     * reported on every run until the local file changes and uploads.
+     */
+    diverged: { remoteId: string; relPath: string }[];
 }
 
 export interface CycleOptions {
@@ -243,6 +258,122 @@ export function describeHeldBack(held: CycleResult["heldBack"]): string | null {
     }
 }
 
+/**
+ * Remote names this computer's disk cannot keep apart.
+ *
+ * The server holds `A.txt` and `a.txt` (or a precomposed and a decomposed
+ * `é.txt`) as two files. A case-insensitive, normalization-insensitive disk
+ * (macOS and Windows by default) stores both under one name: the first run
+ * wrote both downloads to the same local file, and the next run read the
+ * "missing" twin as deleted locally and deleted it on the server. The same
+ * goes for two folders whose names fold together, and for a file and a
+ * folder that do.
+ *
+ * Returns the remote ids caught in a clash and the folded paths that clash
+ * (a local path at or under one of them belongs to the clash too), with one
+ * line per file for the run's failures. Empty on a case-sensitive disk.
+ */
+export function findNameCollisions(
+    remote: Map<string, RemoteFile>,
+    caseInsensitive: boolean,
+    isExcluded?: (relPath: string) => boolean,
+): { ids: Set<string>; foldedPaths: Set<string>; spellings: Map<string, string[]> } {
+    const ids = new Set<string>();
+    const foldedPaths = new Set<string>();
+    const spellings = new Map<string, string[]>();
+    if (!caseInsensitive) return { ids, foldedPaths, spellings };
+
+    const fold = (p: string) => foldForMatch(p, true);
+    // folded path -> the distinct ways the server spells it ("f:" file, "d:" folder)
+    const seen = new Map<string, Set<string>>();
+    const note = (key: string, spelled: string) => {
+        let set = seen.get(key);
+        if (!set) { set = new Set(); seen.set(key, set); }
+        set.add(spelled);
+    };
+    const files = [...remote.values()].filter(r => !isExcluded?.(r.relPath));
+    for (const r of files) {
+        note(fold(r.relPath), `f:${r.relPath}`);
+        const segs = r.relPath.split("/");
+        for (let i = 1; i < segs.length; i++) {
+            const dir = segs.slice(0, i).join("/");
+            note(fold(dir), `d:${dir}`);
+        }
+    }
+    for (const [key, set] of seen) {
+        if (set.size > 1) {
+            foldedPaths.add(key);
+            spellings.set(key, [...set].map(x => x.slice(2)).sort());
+        }
+    }
+    if (foldedPaths.size === 0) return { ids, foldedPaths, spellings };
+    for (const r of files) {
+        if (inCollision(fold(r.relPath), foldedPaths)) ids.add(r.id);
+    }
+    return { ids, foldedPaths, spellings };
+}
+
+/** True when a folded path is, or lies under, one of the clashing paths. */
+function inCollision(folded: string, clashing: Set<string>): boolean {
+    if (clashing.has(folded)) return true;
+    const segs = folded.split("/");
+    for (let i = 1; i < segs.length; i++) {
+        if (clashing.has(segs.slice(0, i).join("/"))) return true;
+    }
+    return false;
+}
+
+/**
+ * Untracked files present on both sides at the same path with the same bytes:
+ * same size, and the local SHA-256 equals the server's content_hash. Only
+ * files the server has hashed qualify; without a hash, equal size alone is not
+ * proof, and the pair goes through the usual conflict handling.
+ */
+async function findIdentical(
+    root: string,
+    local: Map<string, { size: number; isDir: boolean }>,
+    remote: Map<string, RemoteFile>,
+    state: SyncPairState,
+): Promise<Set<string>> {
+    const trackedLocal = new Set(Object.values(state.files).map(r => r.localPath));
+    const out = new Set<string>();
+    const candidates = [...remote.values()].filter(r => {
+        if (state.files[r.id] || !r.contentHash || trackedLocal.has(r.relPath)) return false;
+        const l = local.get(r.relPath);
+        return !!l && !l.isDir && l.size === r.size;
+    });
+    for (const r of candidates) {
+        try {
+            if (await sha256File(join(root, r.relPath)) === r.contentHash) out.add(r.relPath);
+        } catch {
+            /* unreadable now: leave it to the normal plan */
+        }
+    }
+    return out;
+}
+
+/**
+ * The sync root must be there before anything is compared against it. A
+ * missing root (an unplugged disk, an unmounted share) used to scan as an
+ * empty folder: a push-safe backup then reported a clean run with nothing
+ * uploaded, and other modes leaned on the incomplete-scan hold alone to keep
+ * from reading every file as deleted.
+ */
+async function requireRoot(root: string): Promise<void> {
+    let st;
+    try {
+        st = await stat(root);
+    } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        throw new Error(code === "ENOENT"
+            ? `the local folder ${root} does not exist (a disk or share that is not mounted?). Nothing was synced and nothing was deleted on either side.`
+            : `the local folder ${root} cannot be read (${(err as Error).message}). Nothing was synced and nothing was deleted on either side.`);
+    }
+    if (!st.isDirectory()) {
+        throw new Error(`the local sync path ${root} is not a folder. Nothing was synced and nothing was deleted on either side.`);
+    }
+}
+
 /** One full reconcile+apply cycle for a pair. `dryRun` plans without transferring. */
 export async function runCycle(
     client: DosyaClient,
@@ -254,28 +385,79 @@ export async function runCycle(
     const remote = new SyncRemote(client, pair.remoteWorkspaceId);
     const isExcluded = pairExcludes(pair);
 
-    onProgress?.({ kind: "scan" });
-    const scan = await scanLocal(pair.local, isExcluded, { oneFileSystem: pair.oneFileSystem });
-    onProgress?.({ kind: "snapshot" });
-    const snap = await remote.snapshot(pair.remoteFolderId);
-    const remoteById = buildRemotePaths(snap.files, snap.folders, pair.remoteFolderId);
+    await requireRoot(pair.local);
+    // Read first: a damaged state stops the pair before any transfer.
     const state = loadState(pair.id);
 
+    onProgress?.({ kind: "scan" });
+    const scan = await scanLocal(pair.local, isExcluded, { oneFileSystem: pair.oneFileSystem });
+    if (scan.unreadable.includes("")) {
+        throw new Error(`the local folder ${pair.local} cannot be read. Nothing was synced and nothing was deleted on either side.`);
+    }
+    onProgress?.({ kind: "snapshot" });
+    // Hashes let a download be checked against the server's checksum and an
+    // untracked pair of identical files be matched instead of conflicted.
+    const snap = await remote.snapshot(pair.remoteFolderId, { hashes: true });
+    const remoteById = buildRemotePaths(snap.files, snap.folders, pair.remoteFolderId);
+
+    // Names this disk cannot keep apart are left out of the plan entirely,
+    // on both sides and in the state: never downloaded, uploaded or deleted.
+    const caseInsensitive = CASE_INSENSITIVE_FS || probeCaseInsensitive(pair.local);
+    const clash = findNameCollisions(remoteById, caseInsensitive, isExcluded);
+    const collisionFailures: SyncFailure[] = [];
+    let planRemote = remoteById;
+    let planLocal = scan.entries;
+    let planState = state;
+    if (clash.ids.size > 0) {
+        const fold = (p: string) => foldForMatch(p, true);
+        planRemote = new Map([...remoteById].filter(([id]) => !clash.ids.has(id)));
+        planLocal = new Map([...scan.entries].filter(([rel]) => !inCollision(fold(rel), clash.foldedPaths)));
+        planState = {
+            ...state,
+            files: Object.fromEntries(Object.entries(state.files).filter(([id, rec]) =>
+                !clash.ids.has(id) && !inCollision(fold(rec.localPath), clash.foldedPaths))),
+        };
+        for (const id of clash.ids) {
+            const r = remoteById.get(id)!;
+            const f = fold(r.relPath);
+            const key = [...clash.foldedPaths].find(k => f === k || f.startsWith(`${k}/`))!;
+            collisionFailures.push({
+                action: `name-clash ${r.relPath}`,
+                path: r.relPath,
+                pending: true,
+                error: `not synced: dosya has names here that differ only in upper/lower case or accent encoding `
+                    + `(${(clash.spellings.get(key) ?? []).join(", ")}), and this computer's disk treats them as one name. `
+                    + `Rename one of them on dosya. Until then none of them is downloaded, uploaded or deleted.`,
+            });
+        }
+        debug(`sync: ${clash.ids.size} remote file(s) left out: names that fold together on this disk`);
+    }
+
+    const identical = await findIdentical(pair.local, planLocal, planRemote, planState);
+
     const plan = reconcilePlan({
-        local: scan.entries,
-        remote: remoteById,
-        state,
+        local: planLocal,
+        remote: planRemote,
+        state: planState,
         mode: pair.syncMode,
         conflictStrategy: pair.conflictStrategy,
         localIncomplete: scan.incomplete,
         remoteIncomplete: snap.truncated,
         isExcluded,
         allowMassDelete: opts.allowMassDelete === true,
+        identical,
     });
     const planned = plan.actions;
     const heldBack = { count: plan.heldBack.length, reason: plan.holdReason, actions: plan.heldBack };
     if (plan.heldBack.length > 0) {
         debug(`sync: held back ${plan.heldBack.length} deletion(s) (${plan.holdReason})`);
+    }
+    const diverged = plan.diverged;
+    // Records to keep exactly as they were: the clashing names (left alone
+    // until renamed) and push-mode divergences (reported again next run).
+    const keepRecords = [...clash.ids, ...diverged.map(d => d.remoteId)];
+    for (const rec of Object.values(state.files)) {
+        if (!planState.files[rec.remoteId]) keepRecords.push(rec.remoteId);
     }
 
     // Leave out what the server already refused with a 403 for an unchanged
@@ -296,13 +478,17 @@ export async function runCycle(
     });
     const actions = sens.actions;
     const skippedSensitive = sens.skipped;
-    const skippedIds = [...new Set(skippedSensitive.map(s => s.remoteId))];
+    // A conflict whose pull was skipped still uploads its local edit, so its
+    // record follows that upload like any other.
+    const skippedIds = [...new Set(skippedSensitive.filter(s => !s.uploadInstead).map(s => s.remoteId))];
     if (skippedSensitive.length > 0) {
         debug(`sync: ${skippedSensitive.length} write(s) to sensitive local paths skipped (pair does not allow them)`);
     }
 
+    const extra = { unreadable: scan.unreadable, diverged };
+
     if (dryRun) {
-        return { plan: actions, applied: 0, conflicts: actions.filter(a => a.kind === "conflict").length, failures: [], heldBack, skippedSensitive };
+        return { plan: actions, applied: 0, conflicts: actions.filter(a => a.kind === "conflict").length, failures: collisionFailures, heldBack, skippedSensitive, ...extra };
     }
 
     // No actions → local and remote already agree. Persist state from the scan
@@ -310,12 +496,12 @@ export async function runCycle(
     // entirely - this is the common steady-state (e.g. a cron re-run of an
     // unchanged tree), where re-fetching a full paginated snapshot is pure waste.
     if (actions.length === 0) {
-        const next = buildState(pair.id, scan, remoteById, gate.permanent);
+        const next = buildState(pair.id, scan, remoteById, gate.permanent, plan.keepLocalPath);
         carryHeldBack(next.files, state, plan.heldBack);
-        restoreRefused(next.files, state, skippedIds);
+        restoreRefused(next.files, state, [...skippedIds, ...keepRecords]);
         next.sensitiveRefusals = sens.carried;
         saveState(next);
-        return { plan: actions, applied: 0, conflicts: 0, failures: [], heldBack, skippedSensitive };
+        return { plan: actions, applied: 0, conflicts: 0, failures: collisionFailures, heldBack, skippedSensitive, ...extra };
     }
 
     onProgress?.({
@@ -325,7 +511,7 @@ export async function runCycle(
         deletes: actions.filter(a => a.kind === "delete-local" || a.kind === "delete-remote").length,
     });
 
-    const result = await applyActions(remote, pair, actions, snap.folders, onProgress);
+    const result = await applyActions(remote, pair, actions, snap.folders, onProgress, remoteById);
 
     onProgress?.({ kind: "finalize" });
 
@@ -350,9 +536,10 @@ export async function runCycle(
 
     // Build the next state from what this cycle actually did - no second scan,
     // no second snapshot. See buildStateFromResults.
-    const built = buildStateFromResults(pair.id, scan, remoteById, state, result.results, permanent);
+    const built = buildStateFromResults(pair.id, scan, remoteById, state, result.results, permanent, plan.keepLocalPath);
     if (built) {
         carryHeldBack(built.files, state, plan.heldBack);
+        restoreRefused(built.files, state, keepRecords);
         built.sensitiveRefusals = sensitiveRefusals;
         saveState(built);
     } else {
@@ -362,12 +549,15 @@ export async function runCycle(
         const scan2 = await scanLocal(pair.local, isExcluded, { oneFileSystem: pair.oneFileSystem });
         const snap2 = await remote.snapshot(pair.remoteFolderId);
         const remoteById2 = buildRemotePaths(snap2.files, snap2.folders, pair.remoteFolderId);
-        const next = buildState(pair.id, scan2, remoteById2, permanent);
+        const next = buildState(pair.id, scan2, remoteById2, permanent, plan.keepLocalPath);
         carryHeldBack(next.files, state, plan.heldBack);
-        restoreRefused(next.files, state, [...skippedIds, ...result.results.refusedSensitive.map(r => r.remoteId)]);
+        restoreRefused(next.files, state, [...skippedIds, ...result.results.refusedSensitive.map(r => r.remoteId), ...result.results.failedRemoteIds, ...keepRecords]);
         next.sensitiveRefusals = sensitiveRefusals;
         saveState(next);
     }
 
-    return { plan: actions, applied: result.applied, conflicts: result.conflicts, failures: result.failures, heldBack, skippedSensitive };
+    return {
+        plan: actions, applied: result.applied, conflicts: result.conflicts,
+        failures: [...collisionFailures, ...result.failures], heldBack, skippedSensitive, ...extra,
+    };
 }

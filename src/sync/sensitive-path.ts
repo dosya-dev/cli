@@ -33,6 +33,8 @@ const SENSITIVE_DIRS = new Set([
     // command to run (git hooks and core.sshCommand, aws credential_process,
     // kube exec plugins) or grants access outright (authorized_keys).
     ".git",
+    // Mercurial: .hg/hgrc can declare hooks that run on the next hg command.
+    ".hg",
     ".ssh",
     ".gnupg",
     ".aws",
@@ -58,12 +60,22 @@ const SENSITIVE_DIRS = new Set([
     ".cursor",
     ".claude",
     ".devcontainer",
+    ".codex",
+    ".gemini",
+    ".windsurf",
+    ".opencode",
     // Editors and shells that load every script in a directory.
     ".vim",
     ".emacs.d",
     ".tmux",
     ".oh-my-zsh",
     ".bashrc.d",
+    // A common ZDOTDIR: zsh reads its startup files from here.
+    ".zsh",
+    // REPL homes whose startup folders run every script in them
+    // (.ipython/<profile>/startup/, .julia/config/startup.jl).
+    ".ipython",
+    ".julia",
     "windowspowershell",
     // Build tools and package managers: init scripts, wrappers, plugins and
     // registries that the next build or install runs or trusts.
@@ -97,6 +109,7 @@ const SENSITIVE_FILES = new Set([
     ".login",
     ".logout",
     ".kshrc",
+    ".xonshrc",
     ".inputrc",
     ".pam_environment",
     ".envrc",
@@ -110,6 +123,9 @@ const SENSITIVE_FILES = new Set([
     // file from the home or the working directory.
     ".vimrc",
     ".gvimrc",
+    // Neovim's per-directory exrc files.
+    ".nvimrc",
+    ".nvim.lua",
     ".exrc",
     ".emacs",
     ".tmux.conf",
@@ -117,6 +133,11 @@ const SENSITIVE_FILES = new Set([
     ".gdbinit",
     ".lldbinit",
     ".pdbrc",
+    // The usual PYTHONSTARTUP file names.
+    ".pythonrc",
+    ".pythonrc.py",
+    // Mercurial's user config: [hooks] and aliases run commands.
+    ".hgrc",
     ".rprofile",
     ".irbrc",
     ".pryrc",
@@ -143,6 +164,8 @@ const SENSITIVE_FILES = new Set([
     ".curlrc",
     ".wgetrc",
     ".mcp.json",
+    // opencode's project config names MCP servers it starts.
+    "opencode.json",
     // Files that grant login or redirect mail to a program.
     ".rhosts",
     ".shosts",
@@ -189,11 +212,27 @@ const SENSITIVE_RUNS: ReadonlyArray<readonly string[]> = [
  */
 const IGNORABLE_CHARS = /[\u00AD\u034F\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
 
+/**
+ * Full Unicode case folding, as a case-insensitive APFS volume compares names.
+ *
+ * `toLowerCase()` alone is not folding: APFS opens `.\u017Fsh` (long s),
+ * `.\u00DFh` (sharp s folds to "ss") and `.con\uFB01g` (the "fi" ligature) as
+ * `.ssh` and `.config`, and NTFS's upper-case table maps the long s to "S".
+ * Lower, upper, lower again reaches the folded form for every character
+ * whose fold is plain ASCII (checked against the Unicode CaseFolding table,
+ * full mappings): the first lower turns U+1E9E capital sharp s into U+00DF
+ * so the upper pass can expand it to "SS". Over-matching here only costs a
+ * refusal the user can lift.
+ */
+export function foldName(name: string): string {
+    return name.normalize("NFC").toLowerCase().toUpperCase().toLowerCase().normalize("NFC");
+}
+
 function normalizeSegment(seg: string): string {
     // Ignorable characters first (they may hide a trailing dot or a `:`),
     // then a `:stream` suffix, then trailing dots and spaces, the order the
     // Win32 path layer drops them in (`.bashrc.::$DATA` opens `.bashrc`).
-    return seg.replace(IGNORABLE_CHARS, "").normalize("NFC").toLowerCase().replace(/:.*$/s, "").replace(/[. ]+$/, "");
+    return foldName(seg.replace(IGNORABLE_CHARS, "")).replace(/:.*$/s, "").replace(/[. ]+$/, "");
 }
 
 /**

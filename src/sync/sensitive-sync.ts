@@ -33,6 +33,13 @@ export interface SensitiveSkip {
     path: string;
     reason: string;
     remoteId: string;
+    /**
+     * Only the server-to-local half was skipped: the action was a keep-both
+     * conflict, and the local edit uploads as a new version instead (see
+     * gateSensitiveWrites). The engine must then not treat the file as
+     * untouched this cycle.
+     */
+    uploadInstead?: true;
 }
 
 /**
@@ -118,8 +125,19 @@ export function gateSensitiveWrites(
         const rec = prev[t.remoteId];
         const r = remote.get(t.remoteId);
         if (rec && r && t.paths.includes(rec.path) && sameRemote(rec, r)) {
-            skipped.push({ path: rec.path, reason: rec.reason, remoteId: t.remoteId });
             carried[t.remoteId] = rec;
+            // A keep-both conflict is two halves: keep the local edit, pull
+            // the server's version. Only the pull is refused. Skipping the
+            // whole action dropped the local edit too, run after run, with
+            // exit 0, while 'sync add --help' promises local changes to these
+            // paths upload either way. The edit goes up as a new version; the
+            // refused server version stays in the file's version history.
+            if (a.kind === "conflict") {
+                skipped.push({ path: rec.path, reason: rec.reason, remoteId: t.remoteId, uploadInstead: true });
+                kept.push({ kind: "upload-update", relPath: a.relPath, localPath: a.localPath ?? a.relPath, folderId: null, remoteId: a.remoteId });
+                continue;
+            }
+            skipped.push({ path: rec.path, reason: rec.reason, remoteId: t.remoteId });
             continue;
         }
         if (opts.dryRun) {

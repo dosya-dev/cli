@@ -21,6 +21,15 @@ export interface ReconcileInput {
     isExcluded?: (relPath: string) => boolean;
     /** Lift the mass-delete hold (never the incomplete-scan holds). */
     allowMassDelete?: boolean;
+    /**
+     * Paths where an untracked local file and an untracked server file hold
+     * the same bytes (size and SHA-256 checked by the engine). Nothing is
+     * planned for them: the state built after the cycle pairs them. Without
+     * this a run interrupted after its commit, but before the state was
+     * saved, turned every file it had just uploaded into a keep-both conflict
+     * with a byte-identical "conflicted copy".
+     */
+    identical?: Set<string>;
 }
 
 function remoteChanged(r: RemoteFile, rec: SyncFileRecord): boolean {
@@ -140,6 +149,23 @@ export interface ReconcilePlan {
      */
     heldBack: Extract<SyncAction, { kind: "delete-local" | "delete-remote" }>[];
     holdReason: HoldReason | null;
+    /**
+     * push / push-safe: tracked files the server renamed or moved. The mode
+     * does not rename local files, so the local file stays where it is and
+     * the engine records it there, against the server file's new name (by
+     * remoteId -> local path). Without this the record was dropped, the
+     * local file read as new on the next run and was uploaded again under
+     * its old name: a duplicate on the server.
+     */
+    keepLocalPath: Map<string, string>;
+    /**
+     * push / push-safe: tracked files whose content changed on the server
+     * while the local copy did not. The mode does not download, so the two
+     * sides now differ. The engine keeps the previous record (so this is
+     * seen again every run instead of being absorbed as "in sync") and the
+     * run reports it. A later local change uploads over it as usual.
+     */
+    diverged: { remoteId: string; relPath: string }[];
 }
 
 export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
@@ -219,7 +245,10 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
     for (const [rel, entry] of localFiles) {
         if (processedPaths.has(rel)) continue;
         const remoteHere = remoteByPath.get(rel);
-        if (remoteHere && !processedRemoteIds.has(remoteHere.id)) {
+        if (remoteHere && !processedRemoteIds.has(remoteHere.id) && input.identical?.has(rel)) {
+            // Same bytes on both sides: already in sync, nothing to move.
+            processedRemoteIds.add(remoteHere.id);
+        } else if (remoteHere && !processedRemoteIds.has(remoteHere.id)) {
             // Both sides introduced a file at the same path - treat as a conflict.
             actions.push(resolveBothChanged(rel, remoteHere.id, remoteHere, entry, mode, conflictStrategy));
             processedRemoteIds.add(remoteHere.id);
@@ -238,6 +267,22 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
 
     // 4) Mode gating.
     const gated = actions.filter(a => allowedInMode(a.kind, mode));
+    const keepLocalPath = new Map<string, string>();
+    const diverged: ReconcilePlan["diverged"] = [];
+    if (mode === "push" || mode === "push-safe") {
+        for (const a of actions) {
+            if (a.kind === "move-local") keepLocalPath.set(a.remoteId, a.fromPath);
+            if (a.kind === "download-update") {
+                // Content, not metadata: a rename alone moves updated_at too,
+                // and is not a change to report. A new upload bumps the version.
+                const rec = state.files[a.remoteId];
+                const r = remoteFiles.get(a.remoteId);
+                if (rec && r && (r.version !== rec.remoteVersion || r.size !== rec.remoteSize)) {
+                    diverged.push({ remoteId: a.remoteId, relPath: a.localPath });
+                }
+            }
+        }
+    }
 
     // 5) Deletion safety valve - never let a transient read failure or a
     //    suspicious mass-delete wipe a side.
@@ -253,7 +298,9 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
             actions: gated.filter(a => a.kind !== "delete-local" && a.kind !== "delete-remote"),
             heldBack: deletes,
             holdReason,
+            keepLocalPath,
+            diverged,
         };
     }
-    return { actions: gated, heldBack: [], holdReason: null };
+    return { actions: gated, heldBack: [], holdReason: null, keepLocalPath, diverged };
 }

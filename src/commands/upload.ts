@@ -12,9 +12,10 @@ import { ProgressBar, BatchProgress, type FileProgress, type ProgressFactory } f
 import { getLongTimeout } from "../runtime";
 import { Semaphore } from "../semaphore";
 import {
-    uploadMultipart, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, isUploadSidecarName,
+    runResumableUpload, isCliTempName, fileIdentity, identityChange, FileChangedDuringUploadError, SHA256_HEADER,
     type ResumableInfo, type UploadedFile,
 } from "../multipart";
+import { sha256File } from "../hash";
 import { printJson, fatal, fatalError, log, debug, EXIT } from "../output";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
 import type { RemoteFile } from "../sync/types";
@@ -112,8 +113,10 @@ Flags:
   --version-of <file>    Upload as a new version of an existing file (single file)
   --skip-existing        With --recursive: skip files already on dosya with the
                          same path, size and SHA-256. Changed files upload as a
-                         new version. Use it to re-run a backup without
-                         re-sending everything.
+                         new version. A file dosya has not hashed yet cannot be
+                         proven identical, so it is uploaded again (as a new
+                         version) rather than skipped. Use it to re-run a
+                         backup without re-sending everything.
   --json, -j             Output as JSON
 
 Examples:
@@ -172,6 +175,16 @@ async function putWholeFile(
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt <= SINGLE_PUT_RETRIES; attempt++) {
+        // The digest of the bytes about to be streamed, read first (a single
+        // PUT is a file under the multipart threshold). The server checks the
+        // streamed body against it, so a file rewritten while it streams is
+        // refused instead of stored as a mixture of two versions.
+        const before = fileIdentity(filePath);
+        if (before.size !== size) throw new FileChangedDuringUploadError(filePath, `it is ${before.size} bytes, the upload was opened for ${size}`);
+        const sha256 = await sha256File(filePath);
+        const change = identityChange(before, fileIdentity(filePath));
+        if (change) throw new FileChangedDuringUploadError(filePath, change);
+
         // A fresh stream and a fresh bar on every attempt
         const bar = makeBar ? makeBar() : null;
         const stream = Bun.file(filePath).stream();
@@ -184,6 +197,7 @@ async function putWholeFile(
                 headers: {
                     "Content-Type": "application/octet-stream",
                     "Content-Length": String(size),
+                    [SHA256_HEADER]: sha256,
                 },
                 timeout: getLongTimeout(600_000), // 10 min for large files
             });
@@ -262,21 +276,14 @@ async function uploadSingleFile(
     const name = basename(filePath);
     const mime = file.type || "application/octet-stream";
 
-    // Reuse an interrupted session for this exact file, if one is on disk
+    // Open a session, or resume an interrupted one for this exact file. A
+    // saved session the server no longer has (it expired, or it describes
+    // another upload) is replaced by a fresh one rather than failing every
+    // run until someone deletes the resume file by hand.
     const dest = { workspace_id: workspaceId, folder_id: folderId, file_id: versionOfFileId ?? null, file_name: name };
-    const resumed = loadUploadSession(filePath, size, client.apiBase, dest);
-
-    let sessionId: string;
-    let uploadUrl: string;
-    let resumable: ResumableInfo | null;
-
-    if (resumed) {
-        debug(`Reusing upload session ${resumed.session_id} for ${name}`);
-        sessionId = resumed.session_id;
-        uploadUrl = `/api/upload/${resumed.session_id}`;
-        resumable = resumed.resumable;
-    } else {
-        const init = await initWithSlotWait(client, {
+    const outcome = await runResumableUpload({
+        client, filePath, size, dest,
+        init: () => initWithSlotWait(client, {
             workspace_id: workspaceId,
             file_name: name,
             file_size: size,
@@ -284,32 +291,12 @@ async function uploadSingleFile(
             folder_id: folderId,
             // When set, the server records this upload as a new version of the file.
             ...(versionOfFileId ? { file_id: versionOfFileId } : {}),
-        }, name);
-        sessionId = init.session_id;
-        uploadUrl = init.upload_url;
-        resumable = init.resumable;
-
-        // Record the session before sending bytes, so an interrupt mid-upload
-        // is still resumable on the next run
-        if (resumable) saveUploadSession(filePath, makeSidecar(filePath, sessionId, size, resumable, dest));
-    }
-
-    if (resumable) {
-        const bar = progressFor ? progressFor(name, size) : null;
-        try {
-            const uploaded = await uploadMultipart({
-                client, filePath, size, sessionId, resumable,
-                concurrency: parallelParts, bar,
-            });
-            if (bar) bar.finish();
-            removeUploadSession(filePath);
-            return { ok: true, file: uploaded };
-        } catch (err) {
-            bar?.clear();
-            // Keep the sidecar: the whole point is that the next run resumes
-            throw err;
-        }
-    }
+        }, name),
+        multipart: { concurrency: parallelParts },
+        makeBar: progressFor ? () => progressFor(name, size) : undefined,
+    });
+    if ("file" in outcome) return { ok: true, file: outcome.file };
+    const uploadUrl = outcome.uploadUrl;
 
     // Small file - a single streamed PUT, retried by reopening the stream
     const uploaded = await putWholeFile(
@@ -330,8 +317,8 @@ export function walkDir(dir: string, out: WalkResult = { files: [], skipped: [] 
         const fullPath = join(dir, entry.name);
         if (entry.isDirectory()) {
             walkDir(fullPath, out);
-        } else if (entry.isFile() && isUploadSidecarName(entry.name)) {
-            // The CLI's own resume state for an interrupted upload, not
+        } else if (entry.isFile() && isCliTempName(entry.name)) {
+            // The CLI's own resume state and unfinished downloads, not
             // content. Silent: listing it as "skipped" would only confuse.
             continue;
         } else if (entry.isFile()) {
@@ -790,7 +777,7 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     // same path with the same bytes. Without it, a re-run sends every file
     // again and each one becomes a new version of itself.
     const skippedFiles: string[] = [];
-    let sizeOnlySkips = 0;
+    let sizeOnlyResends = 0;
     if (skipExisting) {
         let remote: Map<string, RemoteFile>;
         try {
@@ -809,10 +796,15 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
         await Promise.all(allFiles.map(fp => checkSem.run(async () => {
             const rel = relPath(fp);
             const v = await compareFile({ relPath: rel, absPath: fp, size: screened.sizes.get(fp) ?? 0 }, remote.get(pathKey(rel)));
-            if (v.verdict === "match" || v.verdict === "size-match") {
+            // Only a SHA-256 match proves the server holds these bytes. A
+            // same-size file the server has no hash for yet may well be
+            // different content, and skipping it left the old version as the
+            // only copy while the run said it was complete. It is sent again;
+            // versioning keeps the previous copy.
+            if (v.verdict === "match") {
                 skippedFiles.push(rel);
-                if (v.verdict === "size-match") sizeOnlySkips++;
             } else {
+                if (v.verdict === "size-match") sizeOnlyResends++;
                 keep.push(fp);
             }
         })));
@@ -822,11 +814,13 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
         allFiles.length = 0;
         allFiles.push(...ordered);
         if (!isJson) {
-            const bySize = sizeOnlySkips > 0 ? ` (${sizeOnlySkips} matched by size only: dosya has not hashed them yet)` : "";
-            log(`${skippedFiles.length} file(s) already on dosya, skipped${bySize}. ${allFiles.length} to upload.`);
+            const bySize = sizeOnlyResends > 0
+                ? ` (${sizeOnlyResends} of them match by size only: dosya has not hashed them yet, so they are sent again)`
+                : "";
+            log(`${skippedFiles.length} file(s) already on dosya, skipped. ${allFiles.length} to upload${bySize}.`);
         }
         if (allFiles.length === 0) {
-            if (isJson) printJson({ uploaded: 0, failed: 0, skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), failures: [], files: [] });
+            if (isJson) printJson({ uploaded: 0, failed: 0, skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), size_only_resent: 0, failures: [], files: [] });
             else log("Done. Nothing new to upload.");
             return;
         }
@@ -957,7 +951,7 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     if (isJson) {
         printJson({
             uploaded: completed, failed, failures, files: results,
-            ...(skipExisting ? { skipped: skippedFiles.length, skipped_files: skippedFiles.sort() } : {}),
+            ...(skipExisting ? { skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), size_only_resent: sizeOnlyResends } : {}),
         });
     } else {
         log(`Done. ${completed} uploaded, ${failed} failed${skipExisting ? `, ${skippedFiles.length} skipped` : ""}.`);

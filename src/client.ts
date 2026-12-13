@@ -29,6 +29,38 @@ interface RequestOptions {
 }
 
 const RETRY_DELAYS = [1000, 3000, 8000];
+
+/** A non-2xx response's body, normalized. */
+interface ErrorData {
+    error?: string;
+    /** The server's machine code, from `code` or else `error_code`. */
+    code?: string;
+    /** The server's `error_code` (or the one inferred by errorCodeOf). */
+    error_code?: string;
+    raw?: Record<string, unknown>;
+}
+
+/** Stable code for the per-member concurrent upload-session ceiling. */
+export const CONCURRENT_UPLOAD_LIMIT = "concurrent_upload_limit";
+
+/**
+ * The server's `error_code` for an error body, or one inferred for an answer
+ * that predates it.
+ *
+ * Servers deployed before the code existed refuse a full upload-slot budget
+ * with HTTP 400 (409 in some builds) and only the sentence "You have N
+ * uploads in progress". That answer means "wait", not "never", so it gets
+ * the same code the current server sends; matching the sentence is confined
+ * to this one fallback, and only for a body that carries no code at all.
+ */
+export function errorCodeOf(status: number, body: Record<string, unknown> | null, message: string): string | undefined {
+    if (typeof body?.error_code === "string" && body.error_code) return body.error_code;
+    if (typeof body?.code === "string" && body.code) return undefined;
+    if ((status === 400 || status === 409 || status === 429) && /\buploads? in progress\b/i.test(message)) {
+        return CONCURRENT_UPLOAD_LIMIT;
+    }
+    return undefined;
+}
 const MAX_RETRY_AFTER_MS = 60_000;
 
 /**
@@ -120,15 +152,22 @@ export class DosyaClient {
      * non-JSON body on a 4xx also hints that the API base may be wrong (the
      * classic "pointed at dosya.dev instead of api.dosya.dev → 404 HTML" trap).
      */
-    private async errorData(response: Response): Promise<{ error?: string; code?: string; raw?: Record<string, unknown> }> {
+    private async errorData(response: Response): Promise<ErrorData> {
         const contentType = response.headers.get("content-type") ?? "";
         if (contentType.includes("application/json")) {
             const body = await response.json().catch(() => null) as Record<string, unknown> | null;
             const msg = typeof body?.error === "string" ? (body.error as string).trim() : "";
-            const code = typeof body?.code === "string" ? (body.code as string) : undefined;
+            const errorCode = errorCodeOf(response.status, body, msg);
+            // `code` and `error_code` are the same thing under two names: the
+            // platform switch answers with `code`, the upload gates with
+            // `error_code`. Both are kept so every reader finds the one it
+            // looks for - dropping `error_code` here is what stopped the
+            // upload commands from ever waiting for a free upload slot.
+            const code = typeof body?.code === "string" ? (body.code as string) : errorCode;
             return {
                 ...(msg ? { error: msg } : {}),
                 ...(code ? { code } : {}),
+                ...(errorCode ? { error_code: errorCode } : {}),
                 ...(body ? { raw: body } : {}),
             };
         }
@@ -247,10 +286,10 @@ export class DosyaClient {
                 // it is a 503 for some other reason, the parsed result is
                 // reused below instead of reading the body a second time (a
                 // Response body can only be consumed once).
-                let maintenanceCheck: { error?: string; code?: string; raw?: Record<string, unknown> } | null = null;
+                let maintenanceCheck: ErrorData | null = null;
                 if (response.status === 503) {
                     maintenanceCheck = await this.errorData(response);
-                    if (maintenanceCheck.code === "surface_disabled") {
+                    if (maintenanceCheck.code === "surface_disabled" || maintenanceCheck.error_code === "surface_disabled") {
                         const raw = maintenanceCheck.raw ?? {};
                         const surface = typeof raw.surface === "string" ? raw.surface : "cli";
                         const message = typeof raw.message === "string" ? raw.message : null;
@@ -318,9 +357,10 @@ export class DosyaClient {
     /** Unwrap a response, turning a non-2xx into a typed ApiError. */
     private unwrap<T>(res: ApiResponse<T>): T {
         if (!res.ok) {
-            const err = res.data as { error?: string; error_code?: unknown };
+            const err = res.data as { error?: string; error_code?: unknown; code?: unknown };
             const msg = typeof err?.error === "string" && err.error.trim() ? err.error.trim() : httpErrorMessage(res.status);
-            const code = typeof err?.error_code === "string" && err.error_code ? err.error_code : undefined;
+            const code = typeof err?.error_code === "string" && err.error_code ? err.error_code
+                : typeof err?.code === "string" && err.code ? err.code : undefined;
             throw new ApiError(msg, res.status, code);
         }
         return res.data;

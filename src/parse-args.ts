@@ -70,6 +70,7 @@ const BOOLEAN_FLAGS = new Set([
     "restrict",
     "revoke",
     "size-only",
+    "size-only-ok",
     "skip-existing",
     "strict",
     "strip-metadata",

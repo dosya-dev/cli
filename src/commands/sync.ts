@@ -1,14 +1,15 @@
 import { resolve as resolvePath, join } from "path";
 import { statSync, existsSync, mkdirSync, openSync, writeFileSync, readFileSync, unlinkSync } from "fs";
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
+import { basename } from "path";
 import { createClient } from "../client";
 import { requireAuth } from "../config";
-import { printTable, printJson, fatal, fatalError, log, warn, progressEnd, EXIT } from "../output";
+import { printTable, printJson, fatal, fatalError, log, warn, progressEnd, exitCodeFor, EXIT } from "../output";
 import { isCompiledBinary } from "../runtime";
 import { confirm } from "../prompt";
 import { Resolver } from "../resolver";
 import { pairId, loadSyncConfig, saveSyncConfig, syncDir, setPairAllowSensitive } from "../sync/config";
-import { loadState, removeState } from "../sync/state";
+import { loadState, removeState, SyncStateDamagedError } from "../sync/state";
 import { runCycle, describeHeldBack } from "../sync/engine";
 import { cycleStatus, exitCodeForStatuses, perFileResults, type RunStatus } from "../sync/outcome";
 import { makeSyncReporter } from "../sync/progress";
@@ -20,16 +21,67 @@ function daemonPaths(): { pid: string; log: string } {
     return { pid: join(syncDir(), "watch.pid"), log: join(syncDir(), "watch.log") };
 }
 
-/** True if a background watcher is recorded and its process is alive. */
-function daemonPid(): number | null {
+/**
+ * Something that tells one process apart from a later one given the same pid:
+ * its start time and command line on macOS and Linux (`ps`), its image name on
+ * Windows (`tasklist`). Null when the process is gone or cannot be asked.
+ */
+export function processIdentity(pid: number): string | null {
     try {
-        const pid = Number(readFileSync(daemonPaths().pid, "utf8").trim());
-        if (!pid) return null;
-        process.kill(pid, 0); // throws if the process is gone
-        return pid;
+        if (process.platform === "win32") {
+            const r = spawnSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 5000 });
+            const m = /^"([^"]+)","(\d+)"/m.exec(r.stdout ?? "");
+            return m && Number(m[2]) === pid ? `image:${m[1].toLowerCase()}` : null;
+        }
+        const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000 });
+        const start = (r.stdout ?? "").trim();
+        return r.status === 0 && start ? `start:${start}` : null;
     } catch {
         return null;
     }
+}
+
+/** The command line of a running process, or null (not available on Windows). */
+function processCommand(pid: number): string | null {
+    if (process.platform === "win32") return null;
+    try {
+        const r = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 5000 });
+        const cmd = (r.stdout ?? "").trim();
+        return r.status === 0 && cmd ? cmd : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The pid of the background watcher, if one is running. A pid file outlives
+ * its process (a crash, a reboot), and the number is then handed to some
+ * other process: `sync stop` used to kill whatever held it. The file records
+ * the watcher's identity (see processIdentity) next to its pid, and the pid
+ * counts only while the process still has that identity. A file from an
+ * older CLI holds a bare pid: that process must at least be running
+ * `sync watch`.
+ */
+export function daemonPid(pidFile: string = daemonPaths().pid): number | null {
+    let text: string;
+    try { text = readFileSync(pidFile, "utf8").trim(); } catch { return null; }
+    let pid: number;
+    let identity: string | null = null;
+    try {
+        const rec = JSON.parse(text) as { pid?: unknown; identity?: unknown };
+        pid = typeof rec === "number" ? rec : Number(rec?.pid);
+        if (typeof rec === "object" && rec !== null && typeof rec.identity === "string") identity = rec.identity;
+    } catch {
+        pid = Number(text);
+    }
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    try { process.kill(pid, 0); } catch { return null; } // gone
+    if (identity !== null) return processIdentity(pid) === identity ? pid : null;
+    const cmd = processCommand(pid);
+    if (cmd !== null) return /\bsync\b/.test(cmd) && /\bwatch\b/.test(cmd) ? pid : null;
+    // Windows, legacy file: the image must at least be this CLI's.
+    const image = processIdentity(pid);
+    return image === `image:${basename(process.execPath).toLowerCase()}` ? pid : null;
 }
 
 /** Re-spawn the CLI detached to watch in the background. */
@@ -51,7 +103,11 @@ function startDaemon(pairArg: string | undefined, flags: Record<string, string>)
         stdio: ["ignore", out, out],
         env: { ...process.env, ...(flags.key ? { DOSYA_API_KEY: flags.key } : {}) },
     });
-    if (child.pid) writeFileSync(pidPath, String(child.pid), { mode: 0o600 });
+    if (child.pid) {
+        // Recorded with the process's identity, so a later `sync stop` never
+        // signals another process that inherited the pid (see daemonPid).
+        writeFileSync(pidPath, JSON.stringify({ pid: child.pid, identity: processIdentity(child.pid) }), { mode: 0o600 });
+    }
     child.unref();
 
     log(`Watching in the background (pid ${child.pid}). Logs: ${logPath}`);
@@ -62,6 +118,8 @@ function stopDaemon(flags: Record<string, string>): void {
     const { pid: pidPath } = daemonPaths();
     const pid = daemonPid();
     if (!pid) {
+        // A stale pid file (the watcher is gone, or its pid now belongs to
+        // another process) is removed, and nothing is signalled.
         try { unlinkSync(pidPath); } catch { /* nothing to clean up */ }
         if (flags.json !== undefined) printJson({ ok: true, running: false });
         else log("No background sync is running.");
@@ -86,6 +144,7 @@ Usage:
   dosya sync watch [pair-id] [--daemon]                    Sync continuously (--daemon = background)
   dosya sync stop                                          Stop the background watcher
   dosya sync allow-sensitive <pair-id> [on|off]            Let a pair write sensitive paths
+  dosya sync reset <pair-id>                               Forget what a pair has synced (after a damaged state)
   dosya sync remove <pair-id> [--force]                    Remove a pair
 
 Add flags:
@@ -239,7 +298,18 @@ function syncStatus(rest: string[], flags: Record<string, string>): void {
         fatal(rest[0] ? `No such pair: ${rest[0]}` : "No sync pairs configured.", EXIT.USAGE);
     }
     const rows = pairs.map(p => {
-        const s = loadState(p.id);
+        let s;
+        try {
+            s = loadState(p.id);
+        } catch (err) {
+            // A damaged state is shown, not fatal: status is how the user
+            // finds out which pair needs 'dosya sync reset'.
+            if (!(err instanceof SyncStateDamagedError)) throw err;
+            return {
+                id: p.id, local: p.local, mode: p.syncMode, allowSensitive: p.allowSensitive === true,
+                sensitiveRefused: [] as string[], tracked: 0, lastSync: null as string | null, stateDamaged: true,
+            };
+        }
         return {
             id: p.id, local: p.local, mode: p.syncMode,
             allowSensitive: p.allowSensitive === true,
@@ -247,6 +317,7 @@ function syncStatus(rest: string[], flags: Record<string, string>): void {
             sensitiveRefused: Object.values(s.sensitiveRefusals ?? {}).map(r => r.path).sort(),
             tracked: Object.keys(s.files).length,
             lastSync: s.lastFullSyncAt ? new Date(s.lastFullSyncAt * 1000).toISOString() : null,
+            stateDamaged: false,
         };
     });
     const bgPid = daemonPid();
@@ -260,77 +331,132 @@ function syncStatus(rest: string[], flags: Record<string, string>): void {
         rows.map(r => [
             r.id, r.local, r.mode,
             r.allowSensitive ? "allowed" : r.sensitiveRefused.length > 0 ? `refused (${r.sensitiveRefused.length} skipped)` : "refused",
-            String(r.tracked), r.lastSync ?? "never",
+            r.stateDamaged ? "damaged: run 'dosya sync reset'" : String(r.tracked), r.lastSync ?? "never",
         ]),
     );
 }
 
+/** One line per local folder the scan could not read, or null. */
+function describeUnreadable(paths: string[]): string | null {
+    if (paths.length === 0) return null;
+    const shown = paths.slice(0, 5).map(p => p === "" ? "." : p).join(", ") + (paths.length > 5 ? ` (+${paths.length - 5} more)` : "");
+    return `could not read ${paths.length} local path${paths.length === 1 ? "" : "s"}: ${shown}. `
+        + `Files there were not synced, and nothing on dosya was deleted because of them.`;
+}
+
+/** One line for push-mode files whose server copy changed and was not downloaded, or null. */
+function describeDiverged(items: { relPath: string }[], mode: SyncMode): string | null {
+    if (items.length === 0) return null;
+    const paths = items.map(d => d.relPath);
+    const shown = paths.slice(0, 5).join(", ") + (paths.length > 5 ? ` (+${paths.length - 5} more)` : "");
+    return `${paths.length} file${paths.length === 1 ? "" : "s"} changed on dosya and differ from this computer: ${shown}. `
+        + `${mode} never downloads, so they stay different until the local file changes and uploads again `
+        + `(the server's version is then kept in the file's history).`;
+}
+
 async function syncRun(rest: string[], flags: Record<string, string>): Promise<void> {
-    const { apiKey, apiBase } = await requireAuth(flags.key);
+    const json = flags.json !== undefined;
+    let apiKey: string, apiBase: string;
+    try {
+        ({ apiKey, apiBase } = await requireAuth(flags.key));
+    } catch (err) {
+        // fatalError prints the {ok:false} object itself under --json.
+        return fatalError(err);
+    }
     const client = createClient(apiBase, apiKey);
 
     const cfg = loadSyncConfig();
     const pairs = rest[0] ? cfg.pairs.filter(p => p.id === rest[0]) : cfg.pairs;
     if (pairs.length === 0) {
-        fatal(rest[0] ? `No such pair: ${rest[0]}` : "No sync pairs configured. Add one with: dosya sync add", EXIT.USAGE);
+        const msg = rest[0] ? `No such pair: ${rest[0]}` : "No sync pairs configured. Add one with: dosya sync add";
+        fatal(msg, EXIT.USAGE);
     }
     const dryRun = flags["dry-run"] !== undefined;
 
     const statuses: RunStatus[] = [];
     const summary: unknown[] = [];
-    try {
-        for (const p of pairs) {
-            // Live progress only for an interactive, human (non-JSON, non-dry) run.
-            const reporter = !dryRun && flags.json === undefined ? makeSyncReporter(p.id) : undefined;
+    // Exit codes of pairs that could not run at all (listing refused, auth,
+    // network, a missing folder). One such pair no longer stops the others.
+    const errorCodes: number[] = [];
+    for (const p of pairs) {
+        // Live progress only for an interactive, human (non-JSON, non-dry) run.
+        const reporter = !dryRun && !json ? makeSyncReporter(p.id) : undefined;
+        let res;
+        try {
             // An explicit run re-attempts what an earlier cycle was refused
             // with a 403; the watcher never does (see sync/permanent.ts).
-            const res = await runCycle(client, p, dryRun, reporter, {
+            res = await runCycle(client, p, dryRun, reporter, {
                 retryPermanent: true,
                 allowMassDelete: flags["allow-deletes"] !== undefined,
             });
-            progressEnd(); // close the in-place line before printing the summary
-            // Held deletions are pending work, not a clean no-op: say so.
-            const held = describeHeldBack(res.heldBack);
-            if (held && flags.json === undefined) console.error(`[${p.id}] ${held}`);
-            const heldJson = res.heldBack.count > 0
-                ? { held_back: { count: res.heldBack.count, reason: res.heldBack.reason, paths: res.heldBack.actions.map(a => a.relPath) } }
-                : {};
-            // Sensitive paths this pair does not write from the server: listed
-            // on every run, counted as a failure only the first time.
-            const skippedNote = describeSkippedSensitive(res.skippedSensitive, p.id);
-            if (skippedNote && flags.json === undefined) console.error(`[${p.id}] ${skippedNote}`);
-            const skippedJson = res.skippedSensitive.length > 0
-                ? { skipped_sensitive: res.skippedSensitive.map(s => ({ path: s.path, reason: s.reason })) }
-                : {};
-            if (dryRun) {
-                if (flags.json === undefined) {
-                    log(`[${p.id}] plan: ${res.plan.length} action(s)`);
-                    for (const a of res.plan) log(`  ${a.kind}  ${describeAction(a)}`);
-                }
-                summary.push({ pair: p.id, plan: res.plan, ...heldJson, ...skippedJson });
-            } else {
-                const status = cycleStatus(res);
-                statuses.push(status);
-                if (flags.json === undefined) {
-                    log(`[${p.id}] applied ${res.applied}, ${res.conflicts} conflict(s), ${res.failures.length} failure(s)`);
-                    for (const f of res.failures) console.error(`  failed: ${f.action}: ${f.error}`);
-                }
-                summary.push({
-                    pair: p.id, status, applied: res.applied, conflicts: res.conflicts, failures: res.failures,
-                    // Every planned action with its own outcome, so a script
-                    // can tell exactly which files are safe on the server.
-                    files: perFileResults(res.plan, res.failures),
-                    ...heldJson,
-                    ...skippedJson,
-                });
-            }
+        } catch (err) {
+            progressEnd();
+            const message = err instanceof Error ? err.message : String(err);
+            errorCodes.push(exitCodeFor(err));
+            if (!dryRun) statuses.push("failed");
+            if (!json) console.error(`[${p.id}] error: ${message}`);
+            summary.push({
+                pair: p.id, status: "failed", error: message,
+                ...(err instanceof SyncStateDamagedError ? { state_damaged: true, ...(err.backupPath ? { state_backup: err.backupPath } : {}) } : {}),
+                applied: 0, conflicts: 0, failures: [], files: [],
+            });
+            continue;
         }
-    } catch (err) {
-        return fatalError(err);
+        progressEnd(); // close the in-place line before printing the summary
+        // Held deletions are pending work, not a clean no-op: say so.
+        const held = describeHeldBack(res.heldBack);
+        if (held && !json) console.error(`[${p.id}] ${held}`);
+        const heldJson = res.heldBack.count > 0
+            ? { held_back: { count: res.heldBack.count, reason: res.heldBack.reason, paths: res.heldBack.actions.map(a => a.relPath) } }
+            : {};
+        // Sensitive paths this pair does not write from the server: listed
+        // on every run, counted as a failure only the first time.
+        const skippedNote = describeSkippedSensitive(res.skippedSensitive, p.id);
+        if (skippedNote && !json) console.error(`[${p.id}] ${skippedNote}`);
+        const skippedJson = res.skippedSensitive.length > 0
+            ? { skipped_sensitive: res.skippedSensitive.map(s => ({ path: s.path, reason: s.reason, ...(s.uploadInstead ? { local_change_uploaded: true } : {}) })) }
+            : {};
+        const unreadableNote = describeUnreadable(res.unreadable);
+        if (unreadableNote && !json) console.error(`[${p.id}] ${unreadableNote}`);
+        const divergedNote = describeDiverged(res.diverged, p.syncMode);
+        if (divergedNote && !json) console.error(`[${p.id}] ${divergedNote}`);
+        const extraJson = {
+            ...(res.unreadable.length > 0 ? { unreadable_local: res.unreadable } : {}),
+            ...(res.diverged.length > 0 ? { remote_changed_not_downloaded: res.diverged.map(d => d.relPath) } : {}),
+        };
+        if (dryRun) {
+            if (!json) {
+                log(`[${p.id}] plan: ${res.plan.length} action(s)`);
+                for (const a of res.plan) log(`  ${a.kind}  ${describeAction(a)}`);
+                for (const f of res.failures) console.error(`  not synced: ${f.action}: ${f.error}`);
+            }
+            summary.push({ pair: p.id, plan: res.plan, ...(res.failures.length > 0 ? { not_synced: res.failures } : {}), ...heldJson, ...skippedJson, ...extraJson });
+        } else {
+            const status = cycleStatus(res);
+            statuses.push(status);
+            if (!json) {
+                log(`[${p.id}] applied ${res.applied}, ${res.conflicts} conflict(s), ${res.failures.length} failure(s)`);
+                for (const f of res.failures) console.error(`  ${f.pending ? "not synced" : "failed"}: ${f.action}: ${f.error}`);
+            }
+            summary.push({
+                pair: p.id, status, applied: res.applied, conflicts: res.conflicts, failures: res.failures,
+                // Every planned action with its own outcome, so a script
+                // can tell exactly which files are safe on the server.
+                files: perFileResults(res.plan, res.failures),
+                ...heldJson,
+                ...skippedJson,
+                ...extraJson,
+            });
+        }
     }
 
-    if (flags.json !== undefined) printJson(summary);
-    const code = exitCodeForStatuses(statuses);
+    if (json) printJson(summary);
+    // The worst pair decides, as before; a pair that could not run at all
+    // counts as failed. When no pair ran, the error's own code is kept (auth
+    // 3, network 4, forbidden 5), so scripts can still tell those apart.
+    let code = exitCodeForStatuses(statuses);
+    if (errorCodes.length === pairs.length) code = errorCodes[0];
+    else if (errorCodes.length > 0 && code === EXIT.OK) code = EXIT.ERROR; // a dry run with a failed pair
     if (code !== EXIT.OK) process.exit(code);
 }
 
@@ -391,6 +517,26 @@ function syncAllowSensitive(rest: string[], flags: Record<string, string>): void
     }
 }
 
+/**
+ * `dosya sync reset <pair-id>`: forget what the pair has synced, so the next
+ * run compares both sides from scratch. That run deletes nothing: with no
+ * record of an earlier sync, a file on one side only is copied to the other,
+ * and files on both sides are matched or kept as conflicts. The way back for
+ * a pair whose state was found damaged, which refuses to run until then.
+ */
+function syncReset(rest: string[], flags: Record<string, string>): void {
+    const id = rest[0];
+    if (!id) fatal("Usage: dosya sync reset <pair-id>", EXIT.USAGE);
+    const cfg = loadSyncConfig();
+    if (!cfg.pairs.some(p => p.id === id)) fatal(`No such pair: ${id}. List pairs with: dosya sync list`, EXIT.USAGE);
+    removeState(id);
+    if (flags.json !== undefined) printJson({ ok: true, reset: id });
+    else {
+        log(`Reset ${id}. The next run compares both sides from scratch and deletes nothing; `
+            + "files deleted on one side since the last sync come back from the other.");
+    }
+}
+
 async function syncRemove(rest: string[], flags: Record<string, string>): Promise<void> {
     const id = rest[0];
     if (!id) fatal("Usage: dosya sync remove <pair-id>", EXIT.USAGE);
@@ -427,8 +573,9 @@ export async function sync(args: string[], flags: Record<string, string>, multi:
         case "watch": return syncWatch(rest, flags);
         case "stop": stopDaemon(flags); return;
         case "allow-sensitive": syncAllowSensitive(rest, flags); return;
+        case "reset": syncReset(rest, flags); return;
         case "remove": return syncRemove(rest, flags);
         default:
-            fatal(`Unknown subcommand: sync ${sub}. Usage: dosya sync add|list|status|run|watch|stop|allow-sensitive|remove`, EXIT.USAGE);
+            fatal(`Unknown subcommand: sync ${sub}. Usage: dosya sync add|list|status|run|watch|stop|allow-sensitive|reset|remove`, EXIT.USAGE);
     }
 }

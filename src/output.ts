@@ -1,5 +1,5 @@
 import { formatBytes } from "@dosya-dev/shared";
-import { AuthError, NetworkError } from "./errors";
+import { ApiError, AuthError, MaintenanceError, NetworkError } from "./errors";
 
 export { formatBytes };
 
@@ -7,11 +7,26 @@ export { formatBytes };
 let quietMode = false;
 let debugMode = false;
 let noColorMode = false;
+let jsonMode = false;
 
-export function setOutputFlags(flags: { quiet?: boolean; debug?: boolean; noColor?: boolean }): void {
+export function setOutputFlags(flags: { quiet?: boolean; debug?: boolean; noColor?: boolean; json?: boolean }): void {
     if (flags.quiet) quietMode = true;
     if (flags.debug) debugMode = true;
     if (flags.noColor) noColorMode = true;
+    if (flags.json) jsonMode = true;
+}
+
+/** True when the run was started with --json. */
+export function isJsonMode(): boolean {
+    return jsonMode;
+}
+
+/** Test hook: clear the --json mode set by setOutputFlags. */
+export function resetOutputFlagsForTest(): void {
+    quietMode = false;
+    debugMode = false;
+    noColorMode = false;
+    jsonMode = false;
 }
 
 export function isQuiet(): boolean {
@@ -220,16 +235,46 @@ export const EXIT = {
 
 /** The documented exit code for an error, by its type (and, for AuthError, its status). */
 export function exitCodeFor(err: unknown): number {
+    // A paused surface is "try again later" whichever command met it. It used
+    // to reach here from every command that catches its own errors (verify,
+    // ls, sync run) and fall through to 1, so only the top-level handler ever
+    // produced the documented 75.
+    if (err instanceof MaintenanceError) return EXIT.TEMPFAIL;
     if (err instanceof AuthError) return err.status === 403 ? EXIT.FORBIDDEN : EXIT.AUTH;
     if (err instanceof NetworkError) return EXIT.NETWORK;
     return EXIT.ERROR;
 }
 
 /**
+ * The JSON object a `--json` run prints on stdout when it fails.
+ *
+ * A script that asked for JSON parses stdout; a failure that only wrote to
+ * stderr left it with an empty document to parse and nothing but the exit
+ * code to go on. `exit_code` repeats the process's own code so the object is
+ * complete on its own; `code` is the server's error code when it sent one.
+ */
+export function jsonErrorBody(message: string, exitCode: number, err?: unknown): Record<string, unknown> {
+    const body: Record<string, unknown> = { ok: false, error: message, exit_code: exitCode };
+    if (err instanceof ApiError && err.code) body.code = err.code;
+    if (err instanceof MaintenanceError) {
+        body.code = "surface_disabled";
+        body.surface = err.surface;
+        if (typeof err.body.retry_after === "number") body.retry_after = err.body.retry_after;
+    }
+    return body;
+}
+
+/** Print a failure: always to stderr, and with --json also as a JSON object on stdout. */
+export function printFailure(message: string, exitCode: number, err?: unknown): void {
+    console.error(`error: ${message}`);
+    if (jsonMode) console.log(JSON.stringify(jsonErrorBody(message, exitCode, err), null, 2));
+}
+
+/**
  * Print an error message and exit.
  */
 export function fatal(message: string, code: number = EXIT.ERROR): never {
-    console.error(`error: ${message}`);
+    printFailure(message, code);
     process.exit(code);
 }
 
@@ -245,7 +290,7 @@ export function fatalError(err: unknown): never {
     const code = exitCodeFor(err);
 
     // Message first, then the stack - same ordering as the top-level handler
-    console.error(`error: ${message}`);
+    printFailure(message, code, err);
     if (debugMode && err instanceof Error && err.stack) {
         console.error(err.stack);
     }

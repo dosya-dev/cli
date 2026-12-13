@@ -27,9 +27,12 @@ and SHA-256. Nothing is uploaded, downloaded or changed.
 
 Flags:
   --pair <id>         Verify a sync pair (its folders and excludes)
-  --size-only         Compare sizes only (fast, no hashing)
-  --strict            Also fail on files that exist only on dosya, and on
-                      files that could only be matched by size
+  --size-only         Compare sizes only (fast, no hashing); a size match
+                      then counts as a match
+  --size-only-ok      Accept files dosya has not hashed yet when their size
+                      matches (exit 0 instead of 6). Not proof: a different
+                      file of the same size passes
+  --strict            Also fail on files that exist only on dosya
   --parallel, -c <n>  Files hashed at once (default 4, max 16)
   --json, -j          Output as JSON
 
@@ -41,8 +44,10 @@ Results:
   only on dosya  on dosya but not in the local folder (fine for push-safe)
 
 Exit codes:
-  0 every local file is identical (or matched by size)
-  6 files are missing or different (with --strict: also size-only and extra)
+  0 every local file is identical
+  6 files are missing, different, or only matched by size (dosya has not
+    hashed them yet), or a local folder could not be read (with --strict:
+    also files only on dosya)
   1 the check could not run (for example, an incomplete listing)
 
 Note: 'dosya upload -r ./photos' puts the files in a folder named "photos".
@@ -79,10 +84,19 @@ export function summarize(results: CompareResult[], extra: unknown[]): VerifySum
     return s;
 }
 
-/** 0 when the backup is complete, 6 when it is not. */
-export function verifyExitCode(s: VerifySummary, strict: boolean): number {
+/**
+ * 0 when the backup is proven complete, 6 when it is not.
+ *
+ * A size-only match is not proof: dosya hashes a large file some time after
+ * it lands, and until then a different file of the same size looks the
+ * same. Counting it as success let a check pass while the server held other
+ * content, so it fails unless the caller accepts size matches
+ * (`--size-only-ok`, or `--size-only`, which compares nothing else).
+ */
+export function verifyExitCode(s: VerifySummary, strict: boolean, acceptSizeOnly = false): number {
     if (s.missing > 0 || s.different > 0) return EXIT.PARTIAL;
-    if (strict && (s.size_only > 0 || s.only_on_dosya > 0)) return EXIT.PARTIAL;
+    if (!acceptSizeOnly && s.size_only > 0) return EXIT.PARTIAL;
+    if (strict && s.only_on_dosya > 0) return EXIT.PARTIAL;
     return EXIT.OK;
 }
 
@@ -99,6 +113,7 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
     const isJson = flags.json !== undefined;
     const strict = flags.strict !== undefined;
     const sizeOnly = flags["size-only"] !== undefined;
+    const acceptSizeOnly = sizeOnly || flags["size-only-ok"] !== undefined;
     const concurrency = parseConcurrency(flags.parallel ?? flags.connections);
 
     const { apiKey, apiBase, config } = await requireAuth(flags.key);
@@ -162,7 +177,9 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
         progressEnd();
 
         const summary = summarize(results, extra);
-        const code = verifyExitCode(summary, strict);
+        // A local folder that could not be read means files went unchecked.
+        const verdict = verifyExitCode(summary, strict, acceptSizeOnly);
+        const code = verdict === EXIT.OK && scan.incomplete ? EXIT.PARTIAL : verdict;
         const problems = results.filter(r => r.verdict === "missing" || r.verdict === "different");
 
         if (isJson) {
@@ -201,13 +218,13 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
             show("Missing on dosya:", problems.filter(r => r.verdict === "missing").map(r => r.relPath));
             show("Different:", problems.filter(r => r.verdict === "different").map(r =>
                 r.remoteSize !== r.localSize ? `${r.relPath} (local ${r.localSize} bytes, dosya ${r.remoteSize} bytes)` : `${r.relPath} (same size, different SHA-256)`));
-            if (strict) {
-                show("Only on dosya:", extra.map(e => e.relPath));
-                show("Matched by size only:", results.filter(r => r.verdict === "size-match").map(r => r.relPath));
+            if (!acceptSizeOnly) {
+                show("Matched by size only (not proven identical: dosya has not hashed them yet):",
+                    results.filter(r => r.verdict === "size-match").map(r => r.relPath));
             }
+            if (strict) show("Only on dosya:", extra.map(e => e.relPath));
         }
 
-        if (scan.incomplete && code === EXIT.OK) process.exit(EXIT.PARTIAL);
         if (code !== EXIT.OK) process.exit(code);
     } catch (err) {
         progressEnd();

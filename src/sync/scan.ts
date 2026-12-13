@@ -11,6 +11,12 @@ export interface ScanResult {
     entries: Map<string, LocalEntry>;
     /** True if any directory could not be read - deletes are suppressed this cycle. */
     incomplete: boolean;
+    /**
+     * Root-relative paths that could not be read ("" is the root itself). A
+     * run with any is not a complete sync and must say so: a backup of an
+     * unreadable folder used to finish with exit 0 and nothing uploaded.
+     */
+    unreadable: string[];
 }
 
 export interface ScanOptions {
@@ -47,6 +53,8 @@ export async function scanLocal(
 ): Promise<ScanResult> {
     const entries = new Map<string, LocalEntry>();
     let incomplete = false;
+    const unreadable: string[] = [];
+    const relOf = (full: string) => relative(root, full).split(sep).join("/");
 
     // For --one-file-system, remember the root's device id so we can skip any
     // directory that lives on a different filesystem (a mount or pseudo-fs).
@@ -72,6 +80,7 @@ export async function scanLocal(
                     return { entries: await readdir(dir, { withFileTypes: true }), dir, depth };
                 } catch {
                     incomplete = true;
+                    unreadable.push(relOf(dir));
                     return null;
                 }
             }));
@@ -89,7 +98,7 @@ export async function scanLocal(
                         // (that would needlessly suppress deletions this cycle).
                         if (rootDev !== null) {
                             let dev: number | null = null;
-                            try { dev = (await stat(full)).dev; } catch { incomplete = true; continue; }
+                            try { dev = (await stat(full)).dev; } catch { incomplete = true; unreadable.push(rel); continue; }
                             if (dev !== rootDev) continue;
                         }
                         entries.set(rel, { size: 0, mtimeMs: 0, isDir: true });
@@ -115,9 +124,10 @@ export async function scanLocal(
                 entries.set(rel, { size: st.size, mtimeMs: st.mtimeMs, isDir: false });
             } catch {
                 incomplete = true;
+                unreadable.push(rel);
             }
         }));
     }
 
-    return { entries, incomplete };
+    return { entries, incomplete, unreadable: unreadable.sort() };
 }

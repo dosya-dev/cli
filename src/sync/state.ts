@@ -7,21 +7,98 @@ function statePath(pairId: string): string {
     return join(syncStateDir(), `${pairId}.json`);
 }
 
-export function loadState(pairId: string): SyncPairState {
-    try {
-        const text = readFileSync(statePath(pairId), "utf8");
-        const parsed = JSON.parse(text) as SyncPairState;
-        return {
-            pairId,
-            lastFullSyncAt: parsed.lastFullSyncAt ?? 0,
-            files: parsed.files ?? {},
-            folders: parsed.folders ?? {},
-            permanentFailures: parsed.permanentFailures ?? {},
-            sensitiveRefusals: parsed.sensitiveRefusals ?? {},
-        };
-    } catch {
-        return { pairId, lastFullSyncAt: 0, files: {}, folders: {}, permanentFailures: {} };
+/**
+ * Marker left beside a damaged state file. It holds the path the damaged file
+ * was moved to, and it keeps the pair refusing to run until the user resets
+ * it: without the marker the next run would find no state file at all and
+ * read that as a fresh pair, which is the very thing the refusal prevents.
+ */
+function damagedMarkerPath(pairId: string): string {
+    return join(syncStateDir(), `${pairId}.damaged`);
+}
+
+/**
+ * The pair's sync state could not be read. The pair must not run: an empty
+ * state stands for "nothing was ever synced", so every file deleted on one
+ * side since the last run would read as new on the other and be copied
+ * back, and every local file would be paired again from scratch.
+ */
+export class SyncStateDamagedError extends Error {
+    constructor(public readonly pairId: string, public readonly backupPath: string | null, detail: string) {
+        super(
+            `the sync state of pair ${pairId} is damaged (${detail}), so this pair was not synced: `
+            + `running it without the state would bring back files deleted since the last run. `
+            + (backupPath ? `The damaged file was kept at ${backupPath}. ` : "")
+            + `To start this pair over, run 'dosya sync reset ${pairId}': the next run then compares both sides from scratch `
+            + `and deletes nothing.`,
+        );
+        this.name = "SyncStateDamagedError";
     }
+}
+
+/** True for a parsed value that has the shape of a saved state. */
+function looksLikeState(v: unknown): v is Partial<SyncPairState> {
+    if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+    const s = v as Record<string, unknown>;
+    for (const key of ["files", "folders", "permanentFailures", "sensitiveRefusals"]) {
+        const f = s[key];
+        if (f !== undefined && (typeof f !== "object" || f === null || Array.isArray(f))) return false;
+    }
+    return true;
+}
+
+/**
+ * Load a pair's state. A missing file is a pair that never synced (empty
+ * state). Anything else that cannot be read - garbage, a truncated write, a
+ * file the user cannot read - throws SyncStateDamagedError instead of being
+ * read as empty: that used to bring deleted files back without a word.
+ */
+export function loadState(pairId: string): SyncPairState {
+    const path = statePath(pairId);
+    const marker = damagedMarkerPath(pairId);
+    if (existsSync(marker)) {
+        let backup: string | null = null;
+        try { backup = readFileSync(marker, "utf8").trim() || null; } catch { /* the message just names no file */ }
+        throw new SyncStateDamagedError(pairId, backup, "found damaged on an earlier run");
+    }
+
+    let text: string;
+    try {
+        text = readFileSync(path, "utf8");
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            return { pairId, lastFullSyncAt: 0, files: {}, folders: {}, permanentFailures: {} };
+        }
+        // Unreadable but present (permissions, I/O error): not damaged, so
+        // nothing is moved, but the pair still must not run without it.
+        throw new SyncStateDamagedError(pairId, null, `cannot read ${path}: ${(err as Error).message}`);
+    }
+
+    let parsed: unknown;
+    let detail: string | null = null;
+    try {
+        parsed = JSON.parse(text);
+        if (!looksLikeState(parsed)) detail = "not a sync state";
+    } catch (err) {
+        detail = `not valid JSON: ${(err as Error).message}`;
+    }
+    if (detail !== null) {
+        const backup = `${path}.corrupt-${Date.now()}`;
+        let kept: string | null = null;
+        try { renameSync(path, backup); kept = backup; } catch { /* left in place; it still blocks the pair */ }
+        try { writeFileSync(marker, kept ?? path, { mode: 0o600 }); } catch { /* the state file itself still blocks */ }
+        throw new SyncStateDamagedError(pairId, kept ?? path, detail);
+    }
+
+    const s = parsed as Partial<SyncPairState>;
+    return {
+        pairId,
+        lastFullSyncAt: s.lastFullSyncAt ?? 0,
+        files: s.files ?? {},
+        folders: s.folders ?? {},
+        permanentFailures: s.permanentFailures ?? {},
+        sensitiveRefusals: s.sensitiveRefusals ?? {},
+    };
 }
 
 export function saveState(state: SyncPairState): void {
@@ -38,6 +115,11 @@ export function saveState(state: SyncPairState): void {
     }
 }
 
+/**
+ * Forget a pair's state, and the damaged-state marker with it. A backup of a
+ * damaged state (`.corrupt-<time>`) is left for the user.
+ */
 export function removeState(pairId: string): void {
     try { unlinkSync(statePath(pairId)); } catch { /* already gone */ }
+    try { unlinkSync(damagedMarkerPath(pairId)); } catch { /* none */ }
 }

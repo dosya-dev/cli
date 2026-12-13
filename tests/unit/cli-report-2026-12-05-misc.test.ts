@@ -9,8 +9,8 @@
  *           run's writes.
  */
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync } from "fs";
-import { join } from "path";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, utimesSync, existsSync } from "fs";
+import { join, dirname } from "path";
 import { tmpdir } from "os";
 import { fetchTrash, TRASH_PAGE_SIZE } from "../../src/commands/trash";
 import { walkDir } from "../../src/commands/upload";
@@ -159,5 +159,44 @@ describe("D1 bookmark kept between runs", () => {
         } finally {
             server.stop(true);
         }
+    });
+});
+
+describe("D1 bookmark store across processes", () => {
+    const bm = (n: number) => `00000000-00000000-00000000-${n.toString(16).padStart(32, "0")}`;
+    const BASE = "https://api.dosya.dev";
+    let home: string;
+    const prev = process.env.XDG_CONFIG_HOME;
+    beforeEach(() => { home = mkdtempSync(join(tmpdir(), "dosya-bm-cas-")); process.env.XDG_CONFIG_HOME = home; });
+    afterEach(() => { rmSync(home, { recursive: true, force: true }); process.env.XDG_CONFIG_HOME = prev; });
+
+    it("a late, older bookmark does not replace a newer one already saved", () => {
+        expect(saveBookmark(BASE, bm(0x500))).toBe(true);
+        expect(saveBookmark(BASE, bm(0x100))).toBe(false);
+        expect(loadBookmark(BASE)).toBe(bm(0x500));
+        expect(saveBookmark(BASE, bm(0x600))).toBe(true);
+        expect(loadBookmark(BASE)).toBe(bm(0x600));
+    });
+
+    it("orders by characters, not by locale collation", () => {
+        expect(newerBookmark(bm(0x9), bm(0xa))).toBe(bm(0xa));
+        expect(newerBookmark("0000000a-00000000-00000000-0000000000000000", "00000009-ffffffff-ffffffff-ffffffffffffffff"))
+            .toBe("0000000a-00000000-00000000-0000000000000000");
+    });
+
+    it("an expired newer bookmark does not pin the store", () => {
+        const old = Date.now() - BOOKMARK_MAX_AGE_MS - 1000;
+        saveBookmark(BASE, bm(0x900), old);
+        expect(saveBookmark(BASE, bm(0x100))).toBe(true);
+        expect(loadBookmark(BASE)).toBe(bm(0x100));
+    });
+
+    it("a lock left by a dead process does not block saving for long", () => {
+        mkdirSync(dirname(bookmarkStorePath()), { recursive: true });
+        writeFileSync(`${bookmarkStorePath()}.lock`, "");
+        const past = new Date(Date.now() - 60_000);
+        utimesSync(`${bookmarkStorePath()}.lock`, past, past);
+        expect(saveBookmark(BASE, bm(0x42))).toBe(true);
+        expect(existsSync(`${bookmarkStorePath()}.lock`)).toBe(false);
     });
 });

@@ -288,6 +288,7 @@ export class SyncRemote {
             const manifest = await this.req<{
                 uploads: { relPath: string; fileId: string; r2Key: string; name: string; url: string; size: number; folderId: string | null; contentType: string; ext: string | null }[];
                 refused?: { relPath: string; error: string }[];
+                skipped?: number;
             }>("/api/sync/manifest", {
                 method: "POST",
                 body: {
@@ -309,7 +310,16 @@ export class SyncRemote {
                 answered.add(r.relPath);
                 if (byRel.has(r.relPath)) opts.onError?.(r.relPath, new Error(r.error || "refused by the server"));
             }
-            for (const i of slice) if (!answered.has(i.relPath)) opts.onSkip?.(i.relPath);
+            // A skip is only believable when the server counted it as one. A
+            // file the answer leaves out with no matching skip count was
+            // neither uploaded nor refused, and reporting it as done meant a
+            // run could say "ok" for a file the server never got.
+            const unanswered = slice.filter(i => !answered.has(i.relPath));
+            const skipsBelievable = typeof manifest.skipped === "number" && unanswered.length <= manifest.skipped;
+            for (const i of unanswered) {
+                if (skipsBelievable) opts.onSkip?.(i.relPath);
+                else opts.onError?.(i.relPath, new Error("not uploaded: the server returned neither an upload slot nor a refusal for this file. It is tried again on the next run."));
+            }
             type CommitFile = { file_id: string; r2_key: string; name: string; size: number; folder_id: string | null; content_type: string; ext: string | null };
             type PutOutcome = { cf: CommitFile; relPath: string };
 
@@ -337,7 +347,7 @@ export class SyncRemote {
 
             const done = results.filter((f): f is PutOutcome => f !== null);
             if (done.length > 0) {
-                const commit = await this.req<{ committed: number; committed_at?: number; refused?: { file_id: string; error: string }[] }>("/api/sync/commit", {
+                const commit = await this.req<{ committed: number; committed_at?: number; refused?: { file_id: string; error: string }[]; already_committed?: unknown[] }>("/api/sync/commit", {
                     method: "POST",
                     body: { workspace_id: this.workspaceId, region, files: done.map(d => d.cf) },
                 });
@@ -349,6 +359,29 @@ export class SyncRemote {
                 for (const d of done) {
                     const why = refused.get(d.cf.file_id);
                     if (why !== undefined) opts.onError?.(d.relPath, new Error(`not committed: ${why || "refused by the server"}`));
+                }
+                // `committed` is how many rows the server actually wrote. Fewer
+                // than we sent, with no refusal naming the rest, means some
+                // files did not land and the answer does not say which. None
+                // of the batch is recorded as uploaded then: a file recorded
+                // as synced that is not on the server reads as "deleted on the
+                // server" on the next run, and that run deletes the local
+                // copy. The next run lists the server and pairs whatever did
+                // land (by content when it can).
+                // A retried commit request can find some rows already written by
+                // the first attempt; a newer server names those ids in
+                // `already_committed` instead of counting them again. They are
+                // on the server, so they count as confirmed.
+                const replayed = new Set((commit.already_committed ?? []).filter((id): id is string => typeof id === "string"));
+                const confirmed = typeof commit.committed === "number"
+                    ? commit.committed + landed.filter(d => replayed.has(d.cf.file_id)).length
+                    : NaN;
+                if (!(confirmed >= landed.length)) {
+                    const n = typeof commit.committed === "number" ? commit.committed : "none";
+                    for (const d of landed) {
+                        opts.onError?.(d.relPath, new Error(`not confirmed: the server committed ${n} of the ${landed.length} file(s) sent with this one and did not say which. It is not recorded as synced and is compared again on the next run.`));
+                    }
+                    continue;
                 }
                 committed += landed.length;
                 // committed_at is the updated_at every row in this batch got; an

@@ -3,6 +3,57 @@ import type { DosyaClient } from "./client";
 import type { FileProgress } from "./progress";
 import { debug } from "./output";
 import { ApiError } from "./errors";
+import { sha256File } from "./hash";
+
+/**
+ * Header carrying the SHA-256 of the whole file on the multipart complete call
+ * (and on a single PUT). Lowercase hex; the server compares it with the bytes
+ * it assembled and refuses the upload when they differ.
+ */
+export const SHA256_HEADER = "X-Dosya-Sha256";
+
+/**
+ * What identifies one state of a local file. A same-size rewrite whose
+ * modification time was put back still changes the change time (no
+ * unprivileged call can set it), and a file replaced by rename gets a new
+ * inode, so the four together tell "the bytes may have changed" apart from
+ * "untouched".
+ */
+export interface FileIdentity {
+    size: number;
+    /** Nanosecond timestamps and inode as decimal strings (exact, unlike a float of milliseconds). */
+    mtimeNs: string;
+    ctimeNs: string;
+    ino: string;
+}
+
+export function fileIdentity(filePath: string): FileIdentity {
+    // Full precision: two writes in the same millisecond must still differ.
+    const st = statSync(filePath, { bigint: true });
+    return { size: Number(st.size), mtimeNs: String(st.mtimeNs), ctimeNs: String(st.ctimeNs), ino: String(st.ino) };
+}
+
+/** What differs between two identities of a file, or null when nothing does. */
+export function identityChange(a: FileIdentity, b: FileIdentity): string | null {
+    if (a.size !== b.size) return `its size went from ${a.size} to ${b.size} bytes`;
+    if (a.mtimeNs !== b.mtimeNs) return "its modification time changed";
+    if (a.ctimeNs !== b.ctimeNs) return "its change time changed";
+    if (a.ino !== b.ino) return "it was replaced by another file";
+    return null;
+}
+
+/**
+ * The local file changed while it was being uploaded. Its parts may come from
+ * two different versions of the file, so the upload is not completed: storing
+ * that mixture and calling it a success is the one outcome a backup must never
+ * have.
+ */
+export class FileChangedDuringUploadError extends Error {
+    constructor(filePath: string, what: string) {
+        super(`${filePath} changed while it was being uploaded (${what}). Nothing was stored; upload it again once it is no longer being written.`);
+        this.name = "FileChangedDuringUploadError";
+    }
+}
 
 /**
  * Resumable multipart upload.
@@ -76,6 +127,14 @@ interface UploadSidecar {
     session_id: string;
     file_size: number;
     mtime_ms: number;
+    /**
+     * Change time and inode at the time the session was opened. Size and
+     * mtime alone let a same-size rewrite with its old mtime put back resume
+     * the session, and the finished object mixed parts of both versions.
+     * Sidecars without them are never resumed.
+     */
+    ctime_ns?: string;
+    ino?: string;
     resumable: ResumableInfo;
     /** Absent in sidecars written before 2026-12-05; those are never resumed. */
     dest?: UploadDestination;
@@ -96,6 +155,24 @@ function sidecarPath(filePath: string): string {
  */
 export function isUploadSidecarName(name: string): boolean {
     return name.endsWith(UPLOAD_SIDECAR_SUFFIX) || /\.dosya-upload\.\d+\.tmp$/.test(name);
+}
+
+/**
+ * True for every working file the CLI leaves next to user files: upload resume
+ * state (`.dosya-upload`, `.dosya-upload.<pid>.tmp`), download resume state
+ * (`.dosya-download`, `.dosya-download.<pid>.tmp`), an unfinished parallel
+ * download (`.dosya-part`), a streamed download before its rename
+ * (`.dosya-partial`, also with a random infix) and sync's case-sensitivity
+ * probe. None is user data, and a folder upload taken while a download was
+ * interrupted used to send the half-written `.dosya-part` up as a file. Same
+ * set as the sync engine's DEFAULT_IGNORES.
+ */
+export function isCliTempName(name: string): boolean {
+    return isUploadSidecarName(name)
+        || /\.dosya-download(\.\d+\.tmp)?$/.test(name)
+        || /\.dosya-part$/.test(name)
+        || /\.dosya-partial$/.test(name)
+        || /^\.dosya-case-probe-/.test(name);
 }
 
 function sameDestination(a: UploadDestination | undefined, b: UploadDestination): boolean {
@@ -187,8 +264,9 @@ function resumeStateProblem(sidecar: UploadSidecar, size: number, apiBase: strin
 /**
  * Load a resumable session for this exact file.
  *
- * Size and mtime must both match - resuming against edited content would
- * assemble a corrupt object from parts of two different files.
+ * Size, mtime, change time and inode must all match - resuming against
+ * edited content would assemble a corrupt object from parts of two different
+ * files.
  *
  * A sidecar is a plain file in the target's directory, so anyone who can write
  * that directory - a lower-privileged local user, a collaborator on a shared
@@ -204,8 +282,9 @@ export function loadUploadSession(filePath: string, size: number, apiBase: strin
 
     try {
         const sidecar = JSON.parse(readFileSync(p, "utf8")) as UploadSidecar;
-        const stat = statSync(filePath);
-        if (sidecar.file_size !== size || sidecar.mtime_ms !== Math.floor(stat.mtimeMs)) {
+        const now = fileIdentity(filePath);
+        if (sidecar.file_size !== size || now.size !== size || sidecar.mtime_ms !== Math.floor(Number(now.mtimeNs) / 1e6)
+            || sidecar.ctime_ns !== now.ctimeNs || sidecar.ino !== now.ino) {
             debug(`Ignoring stale upload sidecar for ${filePath} (file changed)`);
             removeUploadSession(filePath);
             return null;
@@ -244,10 +323,13 @@ export function removeUploadSession(filePath: string): void {
 }
 
 export function makeSidecar(filePath: string, sessionId: string, size: number, resumable: ResumableInfo, dest: UploadDestination): UploadSidecar {
+    const id = fileIdentity(filePath);
     return {
         session_id: sessionId,
         file_size: size,
-        mtime_ms: Math.floor(statSync(filePath).mtimeMs),
+        mtime_ms: Math.floor(Number(id.mtimeNs) / 1e6),
+        ctime_ns: id.ctimeNs,
+        ino: id.ino,
         resumable,
         dest,
     };
@@ -331,6 +413,8 @@ function statusMismatch(status: StatusResponse, sessionId: string, size: number,
     if (typeof status.size_bytes === "number" && status.size_bytes !== size) return "file size";
     if (typeof status.part_size === "number" && status.part_size !== partSize) return "part size";
     if (typeof status.total_parts === "number" && status.total_parts !== totalParts) return "part count";
+    // A finished session takes no more parts; its file already exists.
+    if (status.status === "complete") return "the session is already complete";
     return null;
 }
 
@@ -345,6 +429,14 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
     const partSize = resumable.part_size;
     const totalParts = resumable.total_parts;
     const verify = opts.verify !== false;
+
+    // The file as it is now. Every part is read when it is sent, so a rewrite
+    // in the middle of the upload would otherwise be stored as old parts
+    // followed by new ones, and called a success.
+    const before = fileIdentity(filePath);
+    if (before.size !== size) {
+        throw new FileChangedDuringUploadError(filePath, `it is ${before.size} bytes, the upload was opened for ${size}`);
+    }
 
     // Ask the server which parts it already has
     let uploaded = new Set<number>();
@@ -370,6 +462,15 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
     for (let n = 1; n <= totalParts; n++) {
         if (!uploaded.has(n)) missing.push(n);
     }
+
+    // The whole file's SHA-256, read in order alongside the part uploads
+    // (parts go out of order and in parallel, and a resume skips the parts
+    // already stored, so it cannot be built from the parts themselves). Sent
+    // with complete so the server can refuse an object whose bytes are not
+    // this file's. A second read of a file being uploaded costs far less
+    // than the network transfer it runs beside.
+    const digest = sha256File(filePath);
+    digest.catch(() => {}); // observed below; never an unhandled rejection
 
     const limiter = new PartLimiter(opts.concurrency);
     const file = Bun.file(filePath);
@@ -436,13 +537,97 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
     }
     if (firstError) throw firstError;
 
+    const sha256 = await digest;
+    // After the last part was read and the digest finished: any write since
+    // the upload began shows up here, and the session is dropped rather
+    // than completed.
+    const change = identityChange(before, fileIdentity(filePath));
+    if (change) {
+        await client.request(`/api/upload/${encodeURIComponent(opts.sessionId)}`, { method: "DELETE", headers: opts.headers })
+            .catch((err: Error) => debug(`Could not abort upload session: ${err.message}`));
+        throw new FileChangedDuringUploadError(filePath, change);
+    }
+
     const completeRes = await client.request<CompleteResponse>(resumable.complete_url, {
         method: "POST",
-        headers: opts.headers,
+        headers: { ...opts.headers, [SHA256_HEADER]: sha256 },
     });
     if (!completeRes.ok) {
         const err = completeRes.data as unknown as { error?: string };
         throw new Error(err?.error ?? `Completing upload failed: HTTP ${completeRes.status}`);
     }
     return completeRes.data.file;
+}
+
+/** What `upload/init` answers with, as far as the session goes. */
+export interface SessionInit {
+    session_id: string;
+    upload_url: string;
+    resumable: ResumableInfo | null;
+}
+
+export interface ResumableUploadOptions {
+    client: DosyaClient;
+    filePath: string;
+    size: number;
+    dest: UploadDestination;
+    /** Open a new session (POST /api/upload/init, with any slot waiting). */
+    init: () => Promise<SessionInit>;
+    /** Part concurrency, extra headers and per-part verification for the multipart path. */
+    multipart: Pick<MultipartOptions, "concurrency" | "headers" | "verify">;
+    /** A fresh progress bar per attempt, or null for none. */
+    makeBar?: () => FileProgress | null;
+}
+
+/**
+ * Open or resume an upload session for one file and, when the server chose
+ * multipart, upload it. The single-PUT case is left to the caller (it
+ * streams, and each caller retries it its own way): `{ uploadUrl }` comes
+ * back instead of a file.
+ *
+ * The sidecar life cycle lives here so every caller gets the same answers:
+ * - saved before the first byte, so an interrupt can resume;
+ * - a resumed session the server no longer has (expired), or whose record
+ *   describes another upload, is dropped and the file is uploaded once more
+ *   through a fresh session - nothing was sent to the dead one, because
+ *   uploadMultipart checks the status before the first part;
+ * - a file that changed during the upload loses its sidecar too: its parts
+ *   are of no use to the next attempt;
+ * - removed after success.
+ */
+export async function runResumableUpload(opts: ResumableUploadOptions): Promise<{ file: UploadedFile } | { uploadUrl: string }> {
+    const { client, filePath, size, dest } = opts;
+    for (let fresh = false; ; fresh = true) {
+        const resumed = fresh ? null : loadUploadSession(filePath, size, client.apiBase, dest);
+        let session: SessionInit;
+        if (resumed) {
+            debug(`Reusing upload session ${resumed.session_id} for ${dest.file_name}`);
+            session = { session_id: resumed.session_id, upload_url: `/api/upload/${resumed.session_id}`, resumable: resumed.resumable };
+        } else {
+            session = await opts.init();
+            if (session.resumable) saveUploadSession(filePath, makeSidecar(filePath, session.session_id, size, session.resumable, dest));
+        }
+        if (!session.resumable) return { uploadUrl: session.upload_url };
+
+        const bar = opts.makeBar ? opts.makeBar() : null;
+        try {
+            const file = await uploadMultipart({
+                client, filePath, size, sessionId: session.session_id, resumable: session.resumable,
+                bar, resumed: resumed !== null, ...opts.multipart,
+            });
+            bar?.finish();
+            removeUploadSession(filePath);
+            return { file };
+        } catch (err) {
+            bar?.clear();
+            if (resumed && err instanceof UploadSessionMismatchError) {
+                debug(`${err.message}; starting a new upload for ${dest.file_name}`);
+                removeUploadSession(filePath);
+                continue;
+            }
+            if (err instanceof FileChangedDuringUploadError) removeUploadSession(filePath);
+            // Anything else keeps the sidecar: the next run resumes.
+            throw err;
+        }
+    }
 }

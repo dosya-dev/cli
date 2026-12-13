@@ -21,11 +21,20 @@ export interface CycleOutcome {
     applied: number;
     failures: SyncFailure[];
     heldBack: { count: number };
+    /** Local paths the scan could not read (see ScanResult.unreadable). */
+    unreadable?: string[];
+    /** push / push-safe: files whose server copy changed and was not downloaded. */
+    diverged?: unknown[];
 }
 
 export function cycleStatus(r: CycleOutcome): RunStatus {
-    if (r.failures.length > 0) return r.applied > 0 ? "partial" : "failed";
+    const hard = r.failures.filter(f => !f.pending);
+    if (hard.length > 0) return r.applied > 0 ? "partial" : "failed";
+    if (r.failures.length > 0) return "partial";
     if (r.heldBack.count > 0) return "partial";
+    // A folder that could not be read was not synced, whatever else was.
+    if ((r.unreadable?.length ?? 0) > 0) return "partial";
+    if ((r.diverged?.length ?? 0) > 0) return "partial";
     return "ok";
 }
 

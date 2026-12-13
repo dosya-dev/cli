@@ -11,6 +11,7 @@ import { SyncRemote, buildRemotePaths } from "../sync/remote";
 import { resolveRealWithinRoot, unsafeLocalPathReason, openExclusiveTemp, downloadToExclusiveTemp } from "../sync/safe-path";
 import { sensitiveDownloadPathReason } from "../sync/sensitive-path";
 import { printJson, fatal, fatalError, log, debug, EXIT } from "../output";
+import { sha256File } from "../hash";
 
 const HELP = `Download a file from dosya.dev.
 
@@ -53,6 +54,8 @@ interface FileMetadataResponse {
         size_bytes: number;
         mime_type: string;
         current_version?: number | null;
+        /** SHA-256 of the current bytes; null until the server has computed it. */
+        content_hash?: string | null;
     };
 }
 
@@ -301,6 +304,15 @@ async function downloadSegment(
                     lastFlush = Date.now();
                     saveState(outputPath, state);
                 }
+            }
+
+            // A range that ends early leaves the rest of the segment as the
+            // zeros the part file was pre-sized with, and a file of the right
+            // size full of holes passes every later size check. Retried from
+            // where it stopped, like any other broken transfer.
+            const expectedEnd = seg.end + 1;
+            if (offset !== expectedEnd) {
+                throw new Error(`range ${rangeStart}-${seg.end} ended after ${offset - rangeStart} of ${expectedEnd - rangeStart} bytes`);
             }
 
             const elapsed = (Date.now() - segStart) / 1000;
@@ -591,6 +603,24 @@ export async function verifyIntegrity(outputPath: string, size: number, etag: st
     return false;
 }
 
+/** A lowercase SHA-256 hex digest, the format files.content_hash uses. */
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * Compare a downloaded file with the server's SHA-256 of the file. Returns
+ * false (nothing checked) when there is no usable hash; throws IntegrityError
+ * on a mismatch.
+ */
+export async function verifySha256(path: string, contentHash: string | null | undefined): Promise<boolean> {
+    if (typeof contentHash !== "string" || !SHA256_HEX.test(contentHash)) return false;
+    const actual = await sha256File(path);
+    if (actual !== contentHash) {
+        throw new IntegrityError(`Integrity check failed: content SHA-256 ${actual} does not match dosya's ${contentHash}.`);
+    }
+    debug(`Content verified against SHA-256 ${actual}`);
+    return true;
+}
+
 /**
  * Stream the object straight to stdout for shell pipelines.
  *
@@ -794,6 +824,17 @@ async function downloadZip(
     }
 }
 
+/**
+ * Size, then SHA-256 (when the server has one), then the origin ETag (when
+ * it is a checkable MD5) of a downloaded temp file. Throws on any mismatch.
+ */
+async function checkDownloaded(tmp: string, size: number, contentHash: string | null | undefined, etag: string | null): Promise<void> {
+    const written = statSync(tmp).size;
+    if (written !== size) throw new IntegrityError(`incomplete download: expected ${size} bytes, received ${written}`);
+    if (await verifySha256(tmp, contentHash)) return;
+    await verifyIntegrity(tmp, size, etag);
+}
+
 /** Download a whole folder tree to disk, preserving structure. */
 async function downloadRecursive(
     args: string[],
@@ -817,7 +858,10 @@ async function downloadRecursive(
     const isForce = flags.force !== undefined;
     const allowSensitive = flags["allow-sensitive"] !== undefined;
     const remote = new SyncRemote(client, folder.workspaceId);
-    const snap = await remote.snapshot(folder.id || null);
+    const verify = flags["no-verify"] === undefined;
+    // With hashes: every file the server has hashed is checked by SHA-256
+    // after it lands, before it replaces anything.
+    const snap = await remote.snapshot(folder.id || null, { hashes: verify });
     const files = [...buildRemotePaths(snap.files, snap.folders, folder.id || null).values()];
 
     if (files.length === 0) {
@@ -873,13 +917,24 @@ async function downloadRecursive(
                 mkdirSync(dirname(full), { recursive: true });
                 const stall = new StallTimer();
                 let tmp: string;
+                let etag: string | null;
                 try {
                     const res = await fetch(u.url, { signal: stall.signal });
                     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    etag = normalizeEtag(res.headers.get("etag"));
                     // A fresh exclusive temp file, never one that is already there.
                     tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
                 } finally {
                     stall.clear();
+                }
+                // The same checks a single-file download makes, before the
+                // temp file may replace anything: wrong or truncated bytes
+                // used to be renamed over the target and counted as done.
+                try {
+                    await checkDownloaded(tmp, f.size, verify ? f.contentHash : undefined, verify ? etag : null);
+                } catch (err) {
+                    try { unlinkSync(tmp); } catch { /* already gone */ }
+                    throw err;
                 }
                 // Re-check: the file may have appeared during the fetch.
                 if (!isForce && existsSync(full)) {
@@ -1041,7 +1096,7 @@ export async function download(args: string[], flags: Record<string, string>): P
             // Small file - single connection, no Range needed
             debug("Single connection download");
             const etag = await downloadSingleWithRefresh(presignedUrl, partPath, makeBar, refreshUrl);
-            await finishDownload(partPath, outputPath, meta, isJson, 1, etag, verify);
+            await finishDownload(partPath, outputPath, meta, isJson, 1, etag, verify, meta.content_hash);
             return;
         }
 
@@ -1071,7 +1126,7 @@ export async function download(args: string[], flags: Record<string, string>): P
             debug("Server does not support Range requests, falling back to single connection");
             // The probe consumed part of the object; start from a fresh URL
             const etag = await downloadSingleWithRefresh(await refreshUrl(), partPath, makeBar, refreshUrl);
-            await finishDownload(partPath, outputPath, meta, isJson, 1, etag, verify);
+            await finishDownload(partPath, outputPath, meta, isJson, 1, etag, verify, meta.content_hash);
             return;
         }
 
@@ -1159,6 +1214,14 @@ export async function download(args: string[], flags: Record<string, string>): P
             closeFd();
         }
 
+        // Every byte of the file must have arrived through a range; the part
+        // file's own size says nothing (it was created at full size).
+        const received = activeState.segments.reduce((sum, sg) => sum + sg.bytesWritten, 0);
+        if (received !== totalSize) {
+            bar?.clear();
+            throw new Error(`Incomplete download: received ${formatBytes(received)} of ${formatBytes(totalSize)}. Re-run to resume.`);
+        }
+
         if (bar) bar.finish();
 
         const elapsed = (Date.now() - downloadStart) / 1000;
@@ -1166,7 +1229,7 @@ export async function download(args: string[], flags: Record<string, string>): P
 
         // When the probe gave no ETag but the ranges did (and all agreed), that
         // is the ETag to verify against.
-        await finishDownload(partPath, outputPath, meta, isJson, effectiveConns, etagGuard.expected, verify);
+        await finishDownload(partPath, outputPath, meta, isJson, effectiveConns, etagGuard.expected, verify, meta.content_hash);
     } catch (err) {
         fatalError(err);
     }
@@ -1180,6 +1243,7 @@ export async function finishDownload(
     connections: number,
     etag: string | null,
     verify: boolean,
+    contentHash?: string | null,
 ): Promise<void> {
     const written = statSync(partPath).size;
     debug(`File verified: ${written} bytes written`);
@@ -1201,7 +1265,11 @@ export async function finishDownload(
     let verified = false;
     if (verify) {
         try {
-            verified = await verifyIntegrity(partPath, meta.size_bytes, etag);
+            // The server's SHA-256 of the file, when it has one, is the
+            // strongest check there is and does not depend on the storage
+            // backend's ETag format.
+            if (await verifySha256(partPath, contentHash)) verified = true;
+            if (await verifyIntegrity(partPath, meta.size_bytes, etag)) verified = true;
         } catch (err) {
             if (!(err instanceof IntegrityError)) throw err;
             // Corrupt bytes are never kept, and never renamed into place: the
@@ -1225,7 +1293,7 @@ export async function finishDownload(
     }
 
     log(`Saved to ${outputPath}`);
-    if (verify && !verified) log("Content not verified: the server gave no ETag we can check against.");
+    if (verify && !verified) log("Content not verified: the server gave no hash or ETag we can check against.");
     const conns = connections > 1 ? ` (${connections} connections)` : "";
     log(`Done. ${formatBytes(written)} written${conns}.`);
 }

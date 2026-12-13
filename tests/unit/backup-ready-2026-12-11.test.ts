@@ -11,7 +11,7 @@
  * small in-process server with an isolated HOME, so no real config is read.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, setDefaultTimeout } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { createHash } from "crypto";
@@ -131,13 +131,16 @@ describe("compareFile", () => {
 });
 
 describe("verify exit code", () => {
-    it("6 for missing or different; --strict also for size-only and extra", () => {
+    it("6 for missing, different or size-only; --strict also for extra", () => {
         const base = { identical: 3, size_only: 0, different: 0, missing: 0, only_on_dosya: 0 };
         expect(verifyExitCode(base, false)).toBe(EXIT.OK);
         expect(verifyExitCode({ ...base, missing: 1 }, false)).toBe(EXIT.PARTIAL);
         expect(verifyExitCode({ ...base, different: 1 }, false)).toBe(EXIT.PARTIAL);
-        expect(verifyExitCode({ ...base, size_only: 2, only_on_dosya: 4 }, false)).toBe(EXIT.OK);
+        // A size match is not proof the bytes are the same.
+        expect(verifyExitCode({ ...base, size_only: 2 }, false)).toBe(EXIT.PARTIAL);
+        expect(verifyExitCode({ ...base, size_only: 2, only_on_dosya: 4 }, false, true)).toBe(EXIT.OK);
         expect(verifyExitCode({ ...base, size_only: 2 }, true)).toBe(EXIT.PARTIAL);
+        expect(verifyExitCode({ ...base, only_on_dosya: 1 }, false)).toBe(EXIT.OK);
         expect(verifyExitCode({ ...base, only_on_dosya: 1 }, true)).toBe(EXIT.PARTIAL);
     });
 
@@ -299,11 +302,39 @@ describe("dosya verify (end to end)", () => {
         expect(r.code).toBe(0);
     });
 
-    it("--strict fails on files only matched by size", async () => {
+    it("fails on files only matched by size unless told to accept them", async () => {
         const dir = localTree({ "a.txt": "A" });
         fake.files = [{ id: "f1", name: "a.txt", folder_id: null, body: "A", hashed: false }];
-        expect((await cli("verify", dir, "ws_t:")).code).toBe(0);
+        const r = await cli("verify", dir, "ws_t:", "--json");
+        expect(r.code).toBe(6);
+        expect(JSON.parse(r.stdout)).toMatchObject({ ok: false, size_only: ["a.txt"] });
         expect((await cli("verify", dir, "ws_t:", "--strict")).code).toBe(6);
+        expect((await cli("verify", dir, "ws_t:", "--size-only-ok")).code).toBe(0);
+        expect((await cli("verify", dir, "ws_t:", "--size-only")).code).toBe(0);
+    });
+
+    it("a same-size, unhashed, different file is not proven: exit 6 even though sizes match", async () => {
+        const dir = localTree({ "big.bin": "version B" });
+        fake.files = [{ id: "f1", name: "big.bin", folder_id: null, body: "version A", hashed: false }];
+        const r = await cli("verify", dir, "ws_t:", "--json");
+        expect(r.code).toBe(6);
+        expect(JSON.parse(r.stdout).ok).toBe(false);
+    });
+
+    it("says ok: false whenever it exits non-zero, including an unreadable local folder", async () => {
+        if (process.getuid?.() === 0) return; // root reads a mode-0 folder anyway
+        const dir = localTree({ "a.txt": "A", "sub/b.txt": "B" });
+        fake.files = [{ id: "f1", name: "a.txt", folder_id: null, body: "A", hashed: true }];
+        chmodSync(join(dir, "sub"), 0);
+        try {
+            const r = await cli("verify", dir, "ws_t:", "--json");
+            const out = JSON.parse(r.stdout);
+            expect(r.code).toBe(6);
+            expect(out.ok).toBe(false);
+            expect(out.local_incomplete).toBe(true);
+        } finally {
+            chmodSync(join(dir, "sub"), 0o755);
+        }
     });
 });
 
@@ -330,6 +361,20 @@ describe("dosya upload -r --skip-existing (end to end)", () => {
         const r = await cli("upload", dir, "-r", "--contents", "--skip-existing", "-w", "ws_t");
         expect(fake.uploadedNames).toEqual([]);
         expect(r.stdout).toContain("Nothing new to upload");
+        expect(r.code).toBe(0);
+    });
+
+    it("uploads a file dosya has not hashed yet even when its size matches", async () => {
+        const dir = localTree({ "big.bin": "version B", "same.txt": "same" });
+        fake.files = [
+            { id: "f1", name: "big.bin", folder_id: null, body: "version A", hashed: false },
+            { id: "f2", name: "same.txt", folder_id: null, body: "same", hashed: true },
+        ];
+        const r = await cli("upload", dir, "-r", "--contents", "--skip-existing", "-w", "ws_t", "--json");
+        expect(fake.uploadedNames).toEqual(["big.bin"]);
+        const out = JSON.parse(r.stdout);
+        expect(out.skipped_files).toEqual(["same.txt"]);
+        expect(out.size_only_resent).toBe(1);
         expect(r.code).toBe(0);
     });
 

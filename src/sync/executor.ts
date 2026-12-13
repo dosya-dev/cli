@@ -11,7 +11,8 @@ import { isPermanentSyncError, PERMANENT_HINT, type RefusedAction } from "./perm
 import { DELTA_MAX_BYTES } from "./chunker";
 import { Semaphore } from "../semaphore";
 import { StallTimer } from "../stall";
-import type { SyncAction, SyncPair, SyncProgressFn } from "./types";
+import { sha256File } from "./hash";
+import type { RemoteFile, SyncAction, SyncPair, SyncProgressFn } from "./types";
 import type { FolderNode } from "../resolver";
 
 /**
@@ -76,6 +77,13 @@ export interface SyncFailure {
     action: string;
     error: string;
     path?: string;
+    /**
+     * Not attempted on purpose, nothing broke: the file is left exactly as it
+     * is on both sides until something changes (a name clash the local disk
+     * cannot hold, a file the server says it already has). Counts toward a
+     * partial run, never a failed one, and is never reported as done.
+     */
+    pending?: true;
 }
 
 export interface ApplyResult {
@@ -215,12 +223,35 @@ export function occupiedByOtherFile(from: string, to: string): boolean {
     }
 }
 
+/**
+ * Check a finished download against what the listing said the server holds,
+ * before it replaces anything: the size always, and the SHA-256 when the
+ * server has one. Throws on a mismatch, so the caller drops the temp file and
+ * the local file stays as it was. A short or wrong body (a cut connection
+ * that still ended cleanly, a cache serving something else) used to be
+ * renamed into place and recorded as synced, and no later run repaired it.
+ */
+export async function verifyDownload(tmpPath: string, expect: { size?: number; contentHash?: string }): Promise<void> {
+    const got = (await stat(tmpPath)).size;
+    if (typeof expect.size === "number" && got !== expect.size) {
+        throw new Error(`download incomplete or wrong: got ${got} bytes, the server lists ${expect.size}. The local file was left unchanged; it is tried again on the next run.`);
+    }
+    if (expect.contentHash) {
+        const h = await sha256File(tmpPath);
+        if (h !== expect.contentHash) {
+            throw new Error(`download does not match the server's checksum (SHA-256 ${h.slice(0, 12)}..., expected ${expect.contentHash.slice(0, 12)}...). The local file was left unchanged; it is tried again on the next run.`);
+        }
+    }
+}
+
 export async function applyActions(
     remote: SyncRemote,
     pair: SyncPair,
     actions: SyncAction[],
     folders: FolderNode[],
     onProgress?: SyncProgressFn,
+    /** The listing the actions were planned from: sizes and hashes to check downloads against. */
+    remoteFiles?: Map<string, RemoteFile>,
 ): Promise<ApplyResult> {
     const failures: SyncFailure[] = [];
     let applied = 0;
@@ -429,7 +460,14 @@ export async function applyActions(
                     if (trackedIdByRel.has(relPath)) {
                         failNew(relPath, new Error("not uploaded: the server already has a file with this name and size here. It is compared again on the next run."));
                     } else {
-                        debug(`sync: ${relPath} already on the server with the same name and size; skipped`);
+                        // Not uploaded, so not "done": a name and size match is
+                        // not proof of the same content. The next run lists the
+                        // server copy and pairs the two by checksum, or plans
+                        // the conflict if they differ.
+                        failures.push({
+                            action: `upload-new ${relPath}`, path: relPath, pending: true,
+                            error: "not uploaded: the server already has a file with this name and size here. It is compared with this file on the next run.",
+                        });
                     }
                 },
             });
@@ -549,6 +587,8 @@ export async function applyActions(
                     // on the same response, which hangs once res.body is touched).
                     tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
                     stall.clear();
+                    const rf = remoteFiles?.get(a.remoteId);
+                    await verifyDownload(tmp, { size: rf?.size ?? a.size, contentHash: rf?.contentHash });
                     renameSync(tmp, full);
                     tmp = null;
                     const st = await stat(full); // local truth for the state record
@@ -623,6 +663,8 @@ export async function applyActions(
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
                     tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
                     stall.clear();
+                    const rf = remoteFiles?.get(p.remoteId);
+                    await verifyDownload(tmp, { size: rf?.size ?? p.size, contentHash: rf?.contentHash });
                     renameSync(tmp, full);
                     tmp = null;
                     const st = await stat(full);
@@ -643,8 +685,19 @@ export async function applyActions(
     }
 
     // 4) Local moves to match a remote rename/move.
+    //    A move that goes with a content transfer for the same file is only
+    //    half of one change. When the transfer failed, moving anyway put the
+    //    old content under the new name, and since the local path then
+    //    matched the server's, no later run noticed that the content was
+    //    never fetched (or the local edit never uploaded). Both halves are
+    //    left for the next run, which plans them again from the old record.
+    const transferFailed = new Set(results.failedRemoteIds);
     for (const a of actions) {
         if (a.kind !== "move-local") continue;
+        if (transferFailed.has(a.remoteId)) {
+            debug(`sync: not moving ${a.fromPath} -> ${a.toPath}: its content transfer failed this run`);
+            continue;
+        }
         try {
             const to = resolveRealWithinRoot(root, a.toPath);
             const from = resolveRealWithinRoot(root, a.fromPath);

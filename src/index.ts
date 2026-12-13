@@ -1,4 +1,4 @@
-import { setOutputFlags, EXIT, exitCodeFor } from "./output";
+import { setOutputFlags, EXIT, exitCodeFor, printFailure, jsonErrorBody } from "./output";
 import { parseArgs } from "./parse-args";
 import { setRequestTimeout, runCleanup } from "./runtime";
 import { MaintenanceError } from "./errors";
@@ -95,6 +95,7 @@ async function main(): Promise<void> {
         debug: flags.debug !== undefined,
         // https://no-color.org - any non-empty value disables styling
         noColor: flags["no-color"] !== undefined || Boolean(process.env.NO_COLOR),
+        json: flags.json !== undefined,
     });
     setRequestTimeout(flags.timeout);
 
@@ -289,7 +290,13 @@ async function main(): Promise<void> {
         runCleanup();
 
         if (err instanceof MaintenanceError) {
-            if (flags.json !== undefined) { console.error(JSON.stringify(err.body)); process.exit(EXIT.TEMPFAIL); }
+            if (flags.json !== undefined) {
+                // The server's own body on stderr, as before; the parseable
+                // failure object on stdout, as every other --json failure.
+                console.error(JSON.stringify(err.body));
+                console.log(JSON.stringify(jsonErrorBody(err.message, EXIT.TEMPFAIL, err), null, 2));
+                process.exit(EXIT.TEMPFAIL);
+            }
             const label = err.surface === "cli" ? "The dosya CLI" : "dosya.dev";
             console.error(`✗ ${label} is paused for maintenance.`);
             if (err.message && err.message !== "Paused for maintenance") console.error(`  ${err.message}`);
@@ -298,18 +305,19 @@ async function main(): Promise<void> {
         }
 
         const message = err instanceof Error ? err.message : String(err);
-        console.error(`error: ${message}`);
+        const code = exitCodeFor(err);
+        printFailure(message, code, err);
 
         if (flags.debug !== undefined && err instanceof Error && err.stack) {
             console.error(err.stack);
         }
 
-        process.exit(exitCodeFor(err));
+        process.exit(code);
     }
 }
 
 main().catch((err: unknown) => {
     runCleanup();
-    console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
+    printFailure(err instanceof Error ? err.message : String(err), EXIT.ERROR, err);
     process.exit(EXIT.ERROR);
 });

@@ -20,6 +20,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { DosyaClient } from "../../src/client";
 import { runCycle, describeHeldBack } from "../../src/sync/engine";
+import { cycleStatus } from "../../src/sync/outcome";
 import { loadState, saveState } from "../../src/sync/state";
 import type { SyncPair, SyncFileRecord } from "../../src/sync/types";
 
@@ -213,11 +214,15 @@ describe("issue 2: a refused or skipped upload never becomes a local delete", ()
         expect(api.committedNames).toEqual(["ok.txt"]);
     });
 
-    it("a brand-new file skipped as already present is not a failure", async () => {
+    it("a brand-new file skipped as already present is pending, not done and not a hard failure", async () => {
         writeFileSync(join(root, "same.txt"), "x");
         api.manifest.set("same.txt", "skip");
         const r = await runCycle(client, pair, false);
-        expect(r.failures).toEqual([]);
+        // Name and size alone do not prove the server holds these bytes: the
+        // next run compares the two, so this run is partial, not ok.
+        expect(r.failures).toHaveLength(1);
+        expect(r.failures[0].pending).toBe(true);
+        expect(cycleStatus(r)).toBe("partial");
     });
 });
 

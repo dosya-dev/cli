@@ -1,7 +1,7 @@
 import { homedir } from "os";
 import { join } from "path";
 import { mkdirSync, existsSync, chmodSync, unlinkSync, renameSync, writeFileSync, statSync } from "fs";
-import { EXIT, warn } from "./output";
+import { EXIT, fatal, warn } from "./output";
 
 export interface DosyaConfig {
     api_key: string;
@@ -171,17 +171,13 @@ export async function requireAuth(flagKey?: string): Promise<{ apiKey: string; a
     const givenKey = (flagKey || undefined) ?? process.env.DOSYA_API_KEY;
     const apiKey = givenKey ?? config?.api_key;
 
-    if (!apiKey) {
-        console.error("Not authenticated. Run: dosya auth login");
-        process.exit(EXIT.AUTH);
-    }
+    // Through fatal() so a --json run still gets its {ok:false} object on
+    // stdout: a script that asked for JSON must never parse an empty document.
+    if (!apiKey) fatal("Not authenticated. Run: dosya auth login", EXIT.AUTH);
 
     if (givenKey === undefined) {
         const problem = storedKeyBaseProblem(config);
-        if (problem) {
-            console.error(`Error: ${problem}`);
-            process.exit(EXIT.AUTH);
-        }
+        if (problem) fatal(problem, EXIT.AUTH);
     }
 
     return { apiKey, apiBase: resolveApiBase(config), config };
