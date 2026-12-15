@@ -1,6 +1,6 @@
 import { createClient, DosyaClient } from "../client";
 import { requireAuth } from "../config";
-import { printTable, printJson, timeAgo, fatal, fatalError, log, EXIT } from "../output";
+import { printTable, printJson, timeAgo, fatal, fatalError, log, targetFailureOutcome, EXIT } from "../output";
 import { confirm } from "../prompt";
 import { formatBytes } from "@dosya-dev/shared";
 
@@ -125,6 +125,7 @@ async function trashRestore(client: DosyaClient, workspaceId: string, refs: stri
 
     let restored = 0;
     const failures: { target: string; error: string }[] = [];
+    const errors: unknown[] = [];
 
     for (const ref of refs) {
         let match = byId.get(ref);
@@ -134,11 +135,13 @@ async function trashRestore(client: DosyaClient, workspaceId: string, refs: stri
                 match = named[0];
             } else if (named.length > 1) {
                 failures.push({ target: ref, error: `ambiguous - ids: ${named.map(n => n.id).join(", ")}` });
+                errors.push(undefined);
                 continue;
             }
         }
         if (!match) {
             failures.push({ target: ref, error: "not found in trash" });
+            errors.push(undefined);
             continue;
         }
         try {
@@ -148,16 +151,20 @@ async function trashRestore(client: DosyaClient, workspaceId: string, refs: stri
             restored++;
         } catch (err) {
             failures.push({ target: ref, error: (err as Error).message });
+            errors.push(err);
         }
     }
 
+    // A paused service exits 75 and --json carries the standard failure
+    // fields, as every other command does; see targetFailureOutcome.
+    const outcome = failures.length > 0 ? targetFailureOutcome(failures, errors, restored) : null;
     if (flags.json !== undefined) {
-        printJson({ ok: failures.length === 0, restored, failures });
+        printJson({ ...(outcome ? outcome.json : { ok: true }), restored, failures });
     } else {
         for (const f of failures) console.error(`Failed: ${f.target}: ${f.error}`);
         log(`Restored ${restored} item${restored === 1 ? "" : "s"}.`);
     }
-    if (failures.length > 0) process.exit(EXIT.ERROR);
+    if (outcome) process.exit(outcome.exitCode);
 }
 
 async function trashEmpty(client: DosyaClient, workspaceId: string, flags: Record<string, string>): Promise<void> {
@@ -177,6 +184,7 @@ async function trashEmpty(client: DosyaClient, workspaceId: string, flags: Recor
 
     let purged = 0;
     const failures: { target: string; error: string }[] = [];
+    const errors: unknown[] = [];
     for (const f of files) {
         try {
             // A second DELETE on an already-soft-deleted file erases it.
@@ -184,6 +192,7 @@ async function trashEmpty(client: DosyaClient, workspaceId: string, flags: Recor
             purged++;
         } catch (err) {
             failures.push({ target: f.name, error: (err as Error).message });
+            errors.push(err);
         }
     }
     for (const f of folders) {
@@ -195,6 +204,7 @@ async function trashEmpty(client: DosyaClient, workspaceId: string, flags: Recor
             purged++;
         } catch (err) {
             failures.push({ target: f.name, error: (err as Error).message });
+            errors.push(err);
         }
     }
 
@@ -208,14 +218,17 @@ async function trashEmpty(client: DosyaClient, workspaceId: string, flags: Recor
         // The purge itself already happened; an unreadable recount is not fatal.
     }
 
+    // A paused service exits 75 and --json carries the standard failure
+    // fields, as every other command does; see targetFailureOutcome.
+    const outcome = failures.length > 0 ? targetFailureOutcome(failures, errors, purged) : null;
     if (flags.json !== undefined) {
-        printJson({ ok: failures.length === 0, purged, remaining, failures });
+        printJson({ ...(outcome ? outcome.json : { ok: true }), purged, remaining, failures });
     } else {
         for (const f of failures) console.error(`Failed: ${f.target}: ${f.error}`);
         log(`Permanently deleted ${purged} item${purged === 1 ? "" : "s"}.`);
         if (remaining > 0) log(`${remaining} item${remaining === 1 ? "" : "s"} still in the trash.`);
     }
-    if (failures.length > 0) process.exit(EXIT.ERROR);
+    if (outcome) process.exit(outcome.exitCode);
 }
 
 export async function trash(args: string[], flags: Record<string, string>): Promise<void> {

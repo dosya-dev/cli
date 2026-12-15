@@ -30,14 +30,67 @@ export interface ReconcileInput {
      * with a byte-identical "conflicted copy".
      */
     identical?: Set<string>;
+    /**
+     * Tracked files the server renamed onto a path where a local file already
+     * sits, and that local file holds the server file's bytes (size and
+     * SHA-256 checked by the engine). Only these may be paired with the file
+     * at the new path; any other occupant is someone else's file.
+     */
+    renamedOntoIdentical?: Set<string>;
+    /**
+     * Local paths that exist on disk but the scan did not, or could not, look
+     * at: a folder deeper than the scan goes, a file over the size limit, a
+     * symlink or special file, a folder on another filesystem. A tracked file
+     * missing from the scan at such a path is not known to be deleted, so its
+     * server copy is never deleted for it.
+     */
+    localUnseen?: (relPath: string) => boolean;
 }
 
-function remoteChanged(r: RemoteFile, rec: SyncFileRecord): boolean {
-    return r.updatedAt !== rec.remoteUpdatedAt || r.size !== rec.remoteSize || r.version !== rec.remoteVersion;
+/** Something the plan left alone on purpose that the user should hear about. */
+export interface ReconcileNotice {
+    /**
+     * renamed-into-excluded: the server moved a tracked file into a path this
+     *   pair ignores. The local copy is kept, not deleted.
+     * rename-target-occupied: the server renamed a tracked file onto a path
+     *   where a different local file already sits. Neither is touched.
+     */
+    kind: "renamed-into-excluded" | "rename-target-occupied";
+    remoteId: string;
+    /** The tracked file's local path (unchanged). */
+    localPath: string;
+    /** Where the server file now is. */
+    remotePath: string;
+}
+
+/**
+ * Whether the server copy was touched at all since the last sync: content or
+ * metadata. Only used where a "yes" is the cautious answer (a file deleted
+ * locally is pulled back rather than deleted on the server).
+ */
+function remoteTouched(r: RemoteFile, rec: SyncFileRecord): boolean {
+    return r.updatedAt !== rec.remoteUpdatedAt || remoteContentChanged(r, rec);
+}
+
+/**
+ * Whether the server holds different bytes than at the last sync. Every new
+ * upload bumps the version (and usually the size); a rename, a move, a
+ * restore from the trash or a sync-flag change moves `updated_at` only.
+ * Reading a bare `updated_at` change as new content made a server-side
+ * rename look like an edit, and with last-write-wins the rename's newer
+ * timestamp beat an unsynced local edit, which was overwritten and lost.
+ */
+function remoteContentChanged(r: RemoteFile, rec: SyncFileRecord): boolean {
+    return r.version !== rec.remoteVersion || r.size !== rec.remoteSize;
 }
 
 function localChanged(l: LocalEntry, rec: SyncFileRecord): boolean {
     return l.mtimeMs !== rec.localMtimeMs || l.size !== rec.localSize;
+}
+
+/** The local file a download-update was planned against (see SyncAction). */
+function fp(l: LocalEntry): { size: number; mtimeMs: number } {
+    return { size: l.size, mtimeMs: l.mtimeMs };
 }
 
 /** Decide the action when both sides changed, honouring mode then strategy. */
@@ -53,14 +106,14 @@ function resolveBothChanged(
         return { kind: "upload-update", relPath: path, localPath: path, folderId: null, remoteId };
     }
     if (mode === "pull" || mode === "pull-safe") {
-        return { kind: "download-update", relPath: path, remoteId, localPath: path, size: remote.size };
+        return { kind: "download-update", relPath: path, remoteId, localPath: path, size: remote.size, expectLocal: fp(local) };
     }
     if (strategy === "keep-both") {
         return { kind: "conflict", relPath: path, remoteId, localMtimeMs: local.mtimeMs, remoteUpdatedAt: remote.updatedAt, remoteSize: remote.size };
     }
     // last-write-wins: the newer side wins (remote seconds vs local ms→s).
     return remote.updatedAt >= Math.floor(local.mtimeMs / 1000)
-        ? { kind: "download-update", relPath: path, remoteId, localPath: path, size: remote.size }
+        ? { kind: "download-update", relPath: path, remoteId, localPath: path, size: remote.size, expectLocal: fp(local) }
         : { kind: "upload-update", relPath: path, localPath: path, folderId: null, remoteId };
 }
 
@@ -92,7 +145,8 @@ function planRenamed(
 ): SyncAction[] {
     const newPath = remote.relPath;
     const move: SyncAction = { kind: "move-local", fromPath: oldPath, toPath: newPath, remoteId };
-    const rC = remoteChanged(remote, rec);
+    // Content only: the rename itself always moves updated_at.
+    const rC = remoteContentChanged(remote, rec);
     const lC = localChanged(local, rec);
     if (!rC && !lC) return [move];
 
@@ -100,7 +154,7 @@ function planRenamed(
     if (rC && lC) {
         content = resolveBothChanged(newPath, remoteId, remote, local, mode, strategy);
     } else if (rC) {
-        content = { kind: "download-update", relPath: newPath, remoteId, localPath: newPath, size: remote.size };
+        content = { kind: "download-update", relPath: newPath, remoteId, localPath: newPath, size: remote.size, expectLocal: fp(local) };
     } else {
         content = { kind: "upload-update", relPath: newPath, localPath: newPath, folderId: null, remoteId };
     }
@@ -166,6 +220,14 @@ export interface ReconcilePlan {
      * run reports it. A later local change uploads over it as usual.
      */
     diverged: { remoteId: string; relPath: string }[];
+    /**
+     * Tracked files the plan left alone on purpose (see ReconcileNotice, and
+     * ReconcileInput.localUnseen). The engine keeps their previous records
+     * unchanged: a record rebuilt from "what is at the server's path now"
+     * would pair the server file with whatever local file sits there.
+     */
+    keepRecords: string[];
+    notices: ReconcileNotice[];
 }
 
 export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
@@ -173,16 +235,27 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
 
     const localFiles = new Map<string, LocalEntry>();
     for (const [rel, e] of input.local) if (!e.isDir) localFiles.set(rel, e);
-    // Drop ignored remote paths before anything is planned for them. A tracked
-    // file that became ignored then looks absent on both sides and is left alone.
+    // Ignored remote paths are planned in neither direction. A tracked file
+    // that became ignored then looks absent on both sides and is left alone.
+    // They are kept apart, not thrown away: a tracked file the server moved
+    // INTO an ignored path is still there, and must not read as deleted.
     const remoteFiles = new Map<string, RemoteFile>();
-    for (const [id, r] of input.remote) if (!input.isExcluded?.(r.relPath)) remoteFiles.set(id, r);
+    const excludedRemote = new Map<string, RemoteFile>();
+    for (const [id, r] of input.remote) {
+        if (input.isExcluded?.(r.relPath)) excludedRemote.set(id, r);
+        else remoteFiles.set(id, r);
+    }
     const remoteByPath = new Map<string, RemoteFile>();
     for (const r of remoteFiles.values()) remoteByPath.set(r.relPath, r);
 
     const actions: SyncAction[] = [];
     const processedPaths = new Set<string>();
     const processedRemoteIds = new Set<string>();
+    const keepRecords: string[] = [];
+    const notices: ReconcileNotice[] = [];
+    // Push modes never write or delete local files: the local copy is the
+    // source of truth and stays where it is, whatever the server did.
+    const pushMode = mode === "push" || mode === "push-safe";
 
     // 1) Tracked records (state keyed by remoteId).
     for (const [remoteId, rec] of Object.entries(state.files)) {
@@ -190,15 +263,44 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
         const remote = remoteFiles.get(remoteId);
         const oldPath = rec.localPath;
 
+        // The server moved the file into an ignored path (another member
+        // renamed it to `x.dosya-upload`, moved it under `.git/`, or into a
+        // folder this pair excludes). It is not gone: deleting the local copy
+        // as if it were let anyone with write access remove a file from every
+        // synced computer with a rename. Keep the local copy and say so. A
+        // file whose LOCAL path became ignored too is left alone as before.
+        const movedAway = !remote && !pushMode ? excludedRemote.get(remoteId) : undefined;
+        if (movedAway && !input.isExcluded?.(oldPath)) {
+            if (localFiles.has(oldPath)) {
+                keepRecords.push(remoteId);
+                notices.push({ kind: "renamed-into-excluded", remoteId, localPath: oldPath, remotePath: movedAway.relPath });
+            }
+            processedPaths.add(oldPath);
+            continue;
+        }
+
         // Remote moved/renamed since last sync.
         if (remote && remote.relPath !== oldPath) {
             const localAtOld = localFiles.get(oldPath);
-            if (localAtOld && !localFiles.has(remote.relPath)) {
+            const occupied = localFiles.has(remote.relPath);
+            if (occupied && !pushMode && !input.renamedOntoIdentical?.has(remoteId)) {
+                // A different local file already sits at the new name. It is
+                // not this record's file: pairing the two would let the next
+                // server change overwrite it, a server delete remove it, and
+                // a local edit to it upload into the renamed file. Touch
+                // neither, keep the record where it was, and say so.
+                keepRecords.push(remoteId);
+                notices.push({ kind: "rename-target-occupied", remoteId, localPath: oldPath, remotePath: remote.relPath });
+            } else if (localAtOld && (!occupied || pushMode)) {
+                // (A push mode only uploads from the old path and keeps the
+                // file there, see keepLocalPath, so an occupant is no matter.)
                 actions.push(...planRenamed(oldPath, remoteId, remote, localAtOld, rec, mode, conflictStrategy));
-            } else if (!localAtOld && !localFiles.has(remote.relPath)) {
+            } else if (!localAtOld && !occupied) {
                 // local gone entirely - pull it back at the new path
                 actions.push({ kind: "download-new", relPath: remote.relPath, remoteId, localPath: remote.relPath, size: remote.size });
             }
+            // occupied by the same bytes: nothing to transfer; the next
+            // state pairs the server file with the local file at its new path.
             processedPaths.add(oldPath);
             processedPaths.add(remote.relPath);
             continue;
@@ -206,19 +308,29 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
 
         const local = localFiles.get(oldPath);
         if (remote && local) {
-            const rC = remoteChanged(remote, rec);
+            const rC = remoteContentChanged(remote, rec);
             const lC = localChanged(local, rec);
             if (rC && lC) {
                 actions.push(resolveBothChanged(oldPath, remoteId, remote, local, mode, conflictStrategy));
             } else if (rC) {
-                actions.push({ kind: "download-update", relPath: oldPath, remoteId, localPath: oldPath, size: remote.size });
+                actions.push({ kind: "download-update", relPath: oldPath, remoteId, localPath: oldPath, size: remote.size, expectLocal: fp(local) });
             } else if (lC) {
                 actions.push({ kind: "upload-update", relPath: oldPath, localPath: oldPath, folderId: null, remoteId });
             }
             processedPaths.add(oldPath);
+        } else if (remote && !local && input.localUnseen?.(oldPath)) {
+            // Present on disk but not scanned (too deep, too large, now a
+            // symlink, on another filesystem): not deleted. Leave both sides.
+            keepRecords.push(remoteId);
+            processedPaths.add(oldPath);
         } else if (remote && !local) {
-            // Local deleted since last sync.
-            if (remoteChanged(remote, rec)) {
+            // Local deleted since last sync. A pull mode does not delete on
+            // the server, and the server copy is its source of truth: put the
+            // file back now rather than drop the record and only download it
+            // as "new" on the next run. Not while the local scan is
+            // incomplete: the file may only be unreadable, not gone.
+            const pullBack = (mode === "pull" || mode === "pull-safe") && !input.localIncomplete;
+            if (remoteTouched(remote, rec) || pullBack) {
                 actions.push({ kind: "download-new", relPath: remote.relPath, remoteId, localPath: remote.relPath, size: remote.size });
             } else {
                 actions.push({ kind: "delete-remote", remoteId, relPath: oldPath });
@@ -233,6 +345,15 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
             // as fresh, unrestricted folders. See SyncAction in ./types.
             if (localChanged(local, rec)) {
                 actions.push({ kind: "upload-new", relPath: oldPath, localPath: oldPath, folderId: null, remoteId, remoteVanished: true });
+            } else if ((mode === "push" || mode === "push-safe") && !input.remoteIncomplete && !remoteByPath.has(oldPath)) {
+                // A push mode does not delete locally, and the local copy is
+                // its source of truth: upload it again now. Dropping the
+                // record instead only uploaded it on the next run, as an
+                // untracked new file - the same upload, one run late. Not
+                // from a truncated listing, where "missing" proves nothing,
+                // and not when another server file now holds the path: that
+                // pairing is left to the next run, as before.
+                actions.push({ kind: "upload-new", relPath: oldPath, localPath: oldPath, folderId: null, remoteId });
             } else {
                 actions.push({ kind: "delete-local", localPath: oldPath, remoteId, relPath: oldPath });
             }
@@ -277,7 +398,7 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
                 // and is not a change to report. A new upload bumps the version.
                 const rec = state.files[a.remoteId];
                 const r = remoteFiles.get(a.remoteId);
-                if (rec && r && (r.version !== rec.remoteVersion || r.size !== rec.remoteSize)) {
+                if (rec && r && remoteContentChanged(r, rec)) {
                     diverged.push({ remoteId: a.remoteId, relPath: a.localPath });
                 }
             }
@@ -288,7 +409,20 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
     //    suspicious mass-delete wipe a side.
     const deletes = gated.filter((a): a is ReconcilePlan["heldBack"][number] => a.kind === "delete-local" || a.kind === "delete-remote");
     const storedCount = Object.keys(state.files).length;
-    const massDelete = !input.allowMassDelete && storedCount > 10 && deletes.length > 5 && deletes.length > storedCount * 0.5;
+    // Every tracked file gone from one side is held whatever the count: an
+    // emptied sync root (a stale mount point, an unmounted disk, a folder
+    // swapped out from under the pair) looks exactly like that, and a small
+    // pair slipped under the count thresholds below and had all its files
+    // deleted on the other side.
+    const records = Object.values(state.files);
+    const sideEmptied = records.length >= 2 && (
+        records.every(rec => !localFiles.has(rec.localPath))
+        || records.every(rec => !remoteFiles.has(rec.remoteId))
+    );
+    const massDelete = !input.allowMassDelete && (
+        sideEmptied
+        || (storedCount > 10 && deletes.length > 5 && deletes.length > storedCount * 0.5)
+    );
     const holdReason: HoldReason | null = input.localIncomplete ? "local-incomplete"
         : input.remoteIncomplete ? "remote-incomplete"
         : massDelete ? "mass-delete"
@@ -300,7 +434,9 @@ export function reconcilePlan(input: ReconcileInput): ReconcilePlan {
             holdReason,
             keepLocalPath,
             diverged,
+            keepRecords,
+            notices,
         };
     }
-    return { actions: gated, heldBack: [], holdReason: null, keepLocalPath, diverged };
+    return { actions: gated, heldBack: [], holdReason: null, keepLocalPath, diverged, keepRecords, notices };
 }

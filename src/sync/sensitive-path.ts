@@ -64,9 +64,19 @@ const SENSITIVE_DIRS = new Set([
     ".gemini",
     ".windsurf",
     ".opencode",
+    // Coding-agent and editor folders whose mcp.json / config start tool
+    // servers or commands when the folder is opened (bounty reports
+    // 2026-12-15).
+    ".continue",
+    ".roo",
+    ".kiro",
+    ".amazonq",
+    ".atom",
     // Editors and shells that load every script in a directory.
     ".vim",
     ".emacs.d",
+    ".doom.d",
+    ".spacemacs.d",
     ".tmux",
     ".oh-my-zsh",
     ".bashrc.d",
@@ -76,10 +86,40 @@ const SENSITIVE_DIRS = new Set([
     // (.ipython/<profile>/startup/, .julia/config/startup.jl).
     ".ipython",
     ".julia",
+    // Jupyter's config home: jupyter_*_config.py is Python run at startup.
+    ".jupyter",
+    // vncserver runs .vnc/xstartup; Firefox and Thunderbird load user.js
+    // and extensions from their profile folders on Linux.
+    ".vnc",
+    ".mozilla",
+    ".thunderbird",
+    // Ansible's user home: plugins and collections it loads on every run.
+    ".ansible",
     "windowspowershell",
     // Build tools and package managers: init scripts, wrappers, plugins and
     // registries that the next build or install runs or trusts.
     ".husky",
+    // Git hook folders set with core.hooksPath, and lefthook's script
+    // folders: their scripts run on the next commit or push.
+    ".githooks",
+    ".lefthook",
+    ".lefthook-local",
+    // CircleCI pipeline config, run on the next push.
+    ".circleci",
+    // Language version managers: their init scripts are sourced by the shell
+    // rc (nvm.sh, sdkman-init.sh, asdf.sh, rvm) or their shims and bin
+    // folders sit first on PATH, so every `node` or `python` runs them.
+    ".nvm",
+    ".sdkman",
+    ".asdf",
+    ".rvm",
+    ".pyenv",
+    ".rbenv",
+    ".nodenv",
+    ".volta",
+    ".rustup",
+    ".bun",
+    ".deno",
     ".cargo",
     ".gradle",
     ".m2",
@@ -144,6 +184,17 @@ const SENSITIVE_FILES = new Set([
     ".psqlrc",
     ".sqliterc",
     ".my.cnf",
+    ".spacemacs",
+    ".gnuplot",
+    // Jupyter reads these from its config home and the working directory.
+    "jupyter_notebook_config.py",
+    "jupyter_server_config.py",
+    "jupyter_lab_config.py",
+    // Mail tools that pipe messages to, or define, commands to run.
+    ".procmailrc",
+    ".mailcap",
+    ".fetchmailrc",
+    ".muttrc",
     // Version control, package managers and transfer tools: commands,
     // registries and credentials.
     ".gitconfig",
@@ -166,6 +217,26 @@ const SENSITIVE_FILES = new Set([
     ".mcp.json",
     // opencode's project config names MCP servers it starts.
     "opencode.json",
+    // Terraform CLI config: provider_installation and plugin paths name the
+    // binaries the next `terraform init` or `plan` runs.
+    ".terraformrc",
+    "terraform.rc",
+    // Ansible reads ansible.cfg from the working directory: it sets plugin,
+    // callback and vault-password script paths that run on the next play.
+    "ansible.cfg",
+    ".ansible.cfg",
+    // Hook managers: the next commit or push runs what these list.
+    ".pre-commit-config.yaml",
+    "lefthook.yml",
+    ".lefthook.yml",
+    "lefthook-local.yml",
+    ".lefthook-local.yml",
+    // CI pipelines a push runs with the repository's secrets (see also
+    // SENSITIVE_RUNS for .github/workflows).
+    ".gitlab-ci.yml",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    "azure-pipelines.yml",
     // Files that grant login or redirect mail to a program.
     ".rhosts",
     ".shosts",
@@ -179,6 +250,9 @@ const SENSITIVE_FILES = new Set([
 const SENSITIVE_FILE_PATTERNS: ReadonlyArray<RegExp> = [
     // Microsoft.PowerShell_profile.ps1, Microsoft.VSCode_profile.ps1, ...
     /_profile\.ps1$/,
+    // VS Code workspace files carry tasks, launch configs and settings that
+    // run when the workspace is opened.
+    /\.code-workspace$/,
 ];
 
 /**
@@ -190,6 +264,12 @@ const SENSITIVE_RUNS: ReadonlyArray<readonly string[]> = [
     [".config", "autostart"],
     ["start menu", "programs", "startup"],
     ["powershell", "modules"],
+    // CI workflows and the local actions they call, run on the next push.
+    // The rest of .github (issue templates, CODEOWNERS) is ordinary.
+    [".github", "workflows"],
+    [".github", "actions"],
+    [".gitea", "workflows"],
+    [".forgejo", "workflows"],
     // macOS: agents and daemons launchd starts, app configuration and
     // preferences, and plug-in folders the system loads from.
     ["library", "launchagents"],

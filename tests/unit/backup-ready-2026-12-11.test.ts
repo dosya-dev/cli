@@ -132,7 +132,7 @@ describe("compareFile", () => {
 
 describe("verify exit code", () => {
     it("6 for missing, different or size-only; --strict also for extra", () => {
-        const base = { identical: 3, size_only: 0, different: 0, missing: 0, only_on_dosya: 0 };
+        const base = { identical: 3, size_only: 0, hash_pending: 0, different: 0, missing: 0, only_on_dosya: 0 };
         expect(verifyExitCode(base, false)).toBe(EXIT.OK);
         expect(verifyExitCode({ ...base, missing: 1 }, false)).toBe(EXIT.PARTIAL);
         expect(verifyExitCode({ ...base, different: 1 }, false)).toBe(EXIT.PARTIAL);
@@ -151,7 +151,7 @@ describe("verify exit code", () => {
             { relPath: "c", verdict: "different", localSize: 1 },
             { relPath: "d", verdict: "missing", localSize: 1 },
         ], [{}, {}]);
-        expect(s).toEqual({ identical: 1, size_only: 1, different: 1, missing: 1, only_on_dosya: 2 });
+        expect(s).toEqual({ identical: 1, size_only: 1, hash_pending: 0, different: 1, missing: 1, only_on_dosya: 2 });
     });
 });
 
@@ -281,7 +281,7 @@ describe("dosya verify (end to end)", () => {
         const r = await cli("verify", dir, "ws_t:", "--json");
         expect(fake.snapshotQueries[0].get("hashes")).toBe("1");
         const out = JSON.parse(r.stdout);
-        expect(out.summary).toEqual({ identical: 1, size_only: 1, different: 2, missing: 1, only_on_dosya: 1 });
+        expect(out.summary).toEqual({ identical: 1, size_only: 1, hash_pending: 0, different: 2, missing: 1, only_on_dosya: 1 });
         expect(out.missing).toEqual(["gone.txt"]);
         expect(out.different.map((d: { path: string }) => d.path).sort()).toEqual(["changed.txt", "sub/edited.txt"]);
         expect(out.different.find((d: { path: string }) => d.path === "sub/edited.txt").local_sha256).toBe(sha("aaaa"));

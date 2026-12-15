@@ -5,7 +5,8 @@
  * The server stores the SHA-256 of every file's current bytes
  * (files.content_hash). A file whose hash is not computed yet can only be
  * matched by size, and that is reported as its own, weaker result rather
- * than as a match.
+ * than as a match. The server also says when such a hash is still on its way
+ * (`hashPending`), which tells "not hashed yet" from "no hash coming".
  */
 import { sha256File } from "./hash";
 import { Semaphore } from "./semaphore";
@@ -34,6 +35,13 @@ export interface CompareResult {
     remoteSize?: number;
     localHash?: string;
     remoteHash?: string;
+    /**
+     * Only on a "size-match" the server has no hash for: true when the server
+     * says the hash is still being computed (the upload just landed), so a
+     * later look will settle it. Absent when no hash is coming soon, when the
+     * server predates the signal, or with --size-only.
+     */
+    hashPending?: boolean;
 }
 
 /**
@@ -68,7 +76,8 @@ export async function compareFile(
         return { ...base, verdict: "different", remoteSize: remote.size, ...(remote.contentHash ? { remoteHash: remote.contentHash } : {}) };
     }
     if (opts.sizeOnly || !remote.contentHash) {
-        return { ...base, verdict: "size-match", remoteSize: remote.size };
+        const pending = !opts.sizeOnly && remote.hashPending === true;
+        return { ...base, verdict: "size-match", remoteSize: remote.size, ...(pending ? { hashPending: true } : {}) };
     }
     const localHash = await (opts.hashFn ?? sha256File)(local.absPath);
     return {

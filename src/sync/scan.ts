@@ -17,6 +17,39 @@ export interface ScanResult {
      * unreadable folder used to finish with exit 0 and nothing uploaded.
      */
     unreadable: string[];
+    /**
+     * Paths that exist on disk but were not scanned, and why. "too-deep" (a
+     * folder past MAX_DEPTH; nothing under it was seen) and "too-large" (a
+     * file over MAX_FILE_SIZE) also set `incomplete`: files there are not
+     * synced, and must never read as deleted. "not-regular" (a symlink,
+     * socket, device...) and "other-filesystem" (--one-file-system) are left
+     * out on purpose and do not; the reconciler still never deletes the
+     * server copy of a tracked file found at one of them.
+     */
+    skipped: SkippedPath[];
+}
+
+export interface SkippedPath {
+    path: string;
+    reason: "too-deep" | "too-large" | "not-regular" | "other-filesystem";
+}
+
+/**
+ * Whether `relPath` is, or lies under, a path the scan skipped. A tracked
+ * file that is missing from the scan at such a path is not known to be gone.
+ */
+export function makeUnseenCheck(skipped: SkippedPath[]): (relPath: string) => boolean {
+    if (skipped.length === 0) return () => false;
+    const set = new Set(skipped.map(s => s.path));
+    return (relPath: string) => {
+        if (set.has(relPath)) return true;
+        let i = relPath.indexOf("/");
+        while (i !== -1) {
+            if (set.has(relPath.slice(0, i))) return true;
+            i = relPath.indexOf("/", i + 1);
+        }
+        return false;
+    };
 }
 
 export interface ScanOptions {
@@ -29,8 +62,8 @@ export interface ScanOptions {
     oneFileSystem?: boolean;
 }
 
-const MAX_DEPTH = 50;
-const MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024; // 100 GB
+export const MAX_DEPTH = 50;
+export const MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024; // 100 GB
 const DIR_CONCURRENCY = 16;   // directories read in parallel per level
 const STAT_BATCH = 256;       // files statted in parallel per batch
 
@@ -54,6 +87,7 @@ export async function scanLocal(
     const entries = new Map<string, LocalEntry>();
     let incomplete = false;
     const unreadable: string[] = [];
+    const skipped: SkippedPath[] = [];
     const relOf = (full: string) => relative(root, full).split(sep).join("/");
 
     // For --one-file-system, remember the root's device id so we can skip any
@@ -75,7 +109,13 @@ export async function scanLocal(
         for (let i = 0; i < frontier.length; i += DIR_CONCURRENCY) {
             const batch = frontier.slice(i, i + DIR_CONCURRENCY);
             const listings = await Promise.all(batch.map(async ({ dir, depth }) => {
-                if (depth > MAX_DEPTH) return null;
+                if (depth > MAX_DEPTH) {
+                    // Not read, so not known: a file moved down here would
+                    // otherwise look deleted, and be deleted on the server.
+                    incomplete = true;
+                    skipped.push({ path: relOf(dir), reason: "too-deep" });
+                    return null;
+                }
                 try {
                     return { entries: await readdir(dir, { withFileTypes: true }), dir, depth };
                 } catch {
@@ -99,14 +139,17 @@ export async function scanLocal(
                         if (rootDev !== null) {
                             let dev: number | null = null;
                             try { dev = (await stat(full)).dev; } catch { incomplete = true; unreadable.push(rel); continue; }
-                            if (dev !== rootDev) continue;
+                            if (dev !== rootDev) { skipped.push({ path: rel, reason: "other-filesystem" }); continue; }
                         }
                         entries.set(rel, { size: 0, mtimeMs: 0, isDir: true });
                         nextFrontier.push({ dir: full, depth: listing.depth + 1 });
                     } else if (item.isFile()) {
                         files.push({ full, rel });
+                    } else {
+                        // Non-regular entries (symlinks, sockets, devices) are
+                        // skipped on purpose, but remembered: see `skipped`.
+                        skipped.push({ path: rel, reason: "not-regular" });
                     }
-                    // Non-regular entries (symlinks, sockets, devices) are skipped.
                 }
             }
         }
@@ -120,7 +163,11 @@ export async function scanLocal(
         await Promise.all(files.slice(i, i + STAT_BATCH).map(async ({ full, rel }) => {
             try {
                 const st = await stat(full);
-                if (st.size > MAX_FILE_SIZE) return;
+                if (st.size > MAX_FILE_SIZE) {
+                    incomplete = true;
+                    skipped.push({ path: rel, reason: "too-large" });
+                    return;
+                }
                 entries.set(rel, { size: st.size, mtimeMs: st.mtimeMs, isDir: false });
             } catch {
                 incomplete = true;
@@ -129,5 +176,6 @@ export async function scanLocal(
         }));
     }
 
-    return { entries, incomplete, unreadable: unreadable.sort() };
+    skipped.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return { entries, incomplete, unreadable: unreadable.sort(), skipped };
 }

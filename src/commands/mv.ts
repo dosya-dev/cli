@@ -1,6 +1,6 @@
 import { createClient } from "../client";
 import { requireAuth } from "../config";
-import { printJson, fatal, fatalError, log, EXIT } from "../output";
+import { printJson, fatal, fatalError, log, targetFailureOutcome, EXIT } from "../output";
 import { Resolver, type Resolved } from "../resolver";
 import { validateFileName, validateFolderName } from "@dosya-dev/shared";
 
@@ -77,6 +77,7 @@ export async function mv(args: string[], flags: Record<string, string>): Promise
 
         let moved = 0;
         const failures: { target: string; error: string }[] = [];
+        const errors: unknown[] = [];
         for (const s of srcs) {
             try {
                 if (s.type === "file") {
@@ -87,16 +88,20 @@ export async function mv(args: string[], flags: Record<string, string>): Promise
                 moved++;
             } catch (err) {
                 failures.push({ target: s.name, error: (err as Error).message });
+                errors.push(err);
             }
         }
 
+        // A paused service exits 75 and --json carries the standard failure
+        // fields, as every other command does; see targetFailureOutcome.
+        const outcome = failures.length > 0 ? targetFailureOutcome(failures, errors, moved) : null;
         if (isJson) {
-            printJson({ ok: failures.length === 0, action: "move", moved, dest: destId, failures });
+            printJson({ ...(outcome ? outcome.json : { ok: true }), action: "move", moved, dest: destId, failures });
         } else {
             for (const f of failures) console.error(`Failed: ${f.target}: ${f.error}`);
             log(`Moved ${moved} item(s).`);
         }
-        if (failures.length > 0) process.exit(EXIT.ERROR);
+        if (outcome) process.exit(outcome.exitCode);
     } catch (err) {
         fatalError(err);
     }

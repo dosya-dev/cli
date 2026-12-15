@@ -151,7 +151,9 @@ describe("sensitiveDownloadPathReason", () => {
             "project/.eslintrc",
             "project/.prettierrc",
             "project/.editorconfig",
-            "project/.github/workflows/ci.yml",
+            // CI workflows are refused (2026-12-15); the rest of .github is not.
+            "project/.github/ISSUE_TEMPLATE/bug.md",
+            "project/.github/CODEOWNERS",
             ".hidden",
         ]) {
             expect(sensitiveDownloadPathReason(p), p).toBeNull();

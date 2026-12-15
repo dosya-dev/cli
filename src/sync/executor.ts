@@ -3,7 +3,7 @@ import { mkdirSync, renameSync, rmSync, existsSync, lstatSync } from "fs";
 import { stat } from "fs/promises";
 import { loadConfig } from "../config";
 import { debug } from "../output";
-import { SyncRemote, remoteFolderPaths, DEFAULT_SYNC_PARALLEL, UPLOAD_STREAM_THRESHOLD, type UploadItem } from "./remote";
+import { SyncRemote, ChangedAfterUploadError, remoteFolderPaths, DEFAULT_SYNC_PARALLEL, UPLOAD_STREAM_THRESHOLD, type UploadItem } from "./remote";
 import { resolveRealWithinRoot, landsInExcluded, unsafeLocalPathReason, downloadToExclusiveTemp } from "./safe-path";
 import { pairExcludes } from "./config";
 import { sensitiveSyncPathReason, sensitiveRefusalMessage } from "./sensitive-sync";
@@ -119,6 +119,22 @@ function uniqueConflictPath(root: string, relPath: string): string {
         n++;
     }
     return join(root, candidate);
+}
+
+/**
+ * True when the regular file at `full` is not the one a download-update was
+ * planned against (see SyncAction `expectLocal`). Nothing there, or something
+ * that is not a regular file, is not a mismatch this check handles.
+ */
+export function localNoLongerMatches(full: string, expect: { size: number; mtimeMs: number }): boolean {
+    let st;
+    try {
+        st = lstatSync(full);
+    } catch {
+        return false;
+    }
+    if (!st.isFile()) return false;
+    return st.size !== expect.size || st.mtimeMs !== expect.mtimeMs;
 }
 
 /**
@@ -255,7 +271,7 @@ export async function applyActions(
 ): Promise<ApplyResult> {
     const failures: SyncFailure[] = [];
     let applied = 0;
-    const conflicts = actions.filter(a => a.kind === "conflict").length;
+    let conflicts = actions.filter(a => a.kind === "conflict").length;
     const results: SyncResults = {
         uploadedNew: [], uploadedVersion: [], downloaded: [], movedLocal: [],
         deletedRemoteIds: [], failedRemoteIds: [], skippedWithheldIds: [], permanentFailures: [],
@@ -501,6 +517,18 @@ export async function applyActions(
             applied++;
             upDone++; upBytes += item.size; reportUp();
         } catch (err) {
+            // The server took the file, but it changed while it was sent.
+            // Track the server copy (so the next run uploads the change as a
+            // version of it, not as a clash with an untracked twin) and
+            // report the file as not synced.
+            // Not failNew: the tracked id it would keep is superseded by the
+            // new file's, and keeping both would pair one local file twice.
+            if (err instanceof ChangedAfterUploadError) {
+                const up = err.result;
+                results.uploadedNew.push({ relPath: item.relPath, fileId: up.fileId, name: item.name, folderId: item.folderId, size: up.size, updatedAt: up.updatedAt, version: up.version });
+                fail("upload-new", item.relPath, err);
+                return;
+            }
             failNew(item.relPath, err as Error);
         }
     })));
@@ -531,7 +559,17 @@ export async function applyActions(
             applied++;
             upDone++; upBytes += u.size; reportUp();
         } catch (err) {
-            results.failedRemoteIds.push(u.remoteId);
+            if (err instanceof ChangedAfterUploadError) {
+                // A version landed, but the file changed while it was sent.
+                // Record the server's new version against the scan's local
+                // identity: the next run sees the local change and uploads
+                // it, where carrying the old record forward would read as
+                // "both sides changed" and could conflict with our own upload.
+                const up = err.result;
+                results.uploadedVersion.push({ remoteId: u.remoteId, size: up.size, updatedAt: up.updatedAt, version: up.version });
+            } else {
+                results.failedRemoteIds.push(u.remoteId);
+            }
             fail("upload-update", u.relPath, err);
         }
     })));
@@ -589,6 +627,15 @@ export async function applyActions(
                     stall.clear();
                     const rf = remoteFiles?.get(a.remoteId);
                     await verifyDownload(tmp, { size: rf?.size ?? a.size, contentHash: rf?.contentHash });
+                    // An update replaces only the file it was planned for.
+                    // Anything else now at the path (edited since the scan,
+                    // or a different file altogether) is kept as a
+                    // conflicted copy, never written over.
+                    if (a.kind === "download-update" && a.expectLocal && localNoLongerMatches(full, a.expectLocal)) {
+                        renameSync(full, uniqueConflictPath(root, a.localPath));
+                        conflicts++;
+                        debug(`sync: ${a.localPath} is not the file the plan saw; kept it as a conflicted copy`);
+                    }
                     renameSync(tmp, full);
                     tmp = null;
                     const st = await stat(full); // local truth for the state record

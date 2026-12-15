@@ -61,6 +61,30 @@ export function errorCodeOf(status: number, body: Record<string, unknown> | null
     }
     return undefined;
 }
+
+/**
+ * The machine code of a normalized error body: `error_code` (the upload
+ * gates), else `code` (the platform switch). One reader for every path that
+ * turns a response into an ApiError, so the same body never carries a code
+ * on one path and none on another.
+ */
+export function apiErrorCode(data: unknown): string | undefined {
+    const d = data as { error_code?: unknown; code?: unknown } | null | undefined;
+    if (typeof d?.error_code === "string" && d.error_code) return d.error_code;
+    if (typeof d?.code === "string" && d.code) return d.code;
+    return undefined;
+}
+
+/**
+ * Whether an error is the "every upload slot is taken, wait" refusal. Shared
+ * by `dosya upload` and sync, which used to read the code differently: sync
+ * looked at `error_code` alone and failed outright on a body that carried
+ * only `code`.
+ */
+export function isUploadSlotLimit(err: unknown): boolean {
+    return err instanceof ApiError && err.code === CONCURRENT_UPLOAD_LIMIT;
+}
+
 const MAX_RETRY_AFTER_MS = 60_000;
 
 /**
@@ -357,11 +381,9 @@ export class DosyaClient {
     /** Unwrap a response, turning a non-2xx into a typed ApiError. */
     private unwrap<T>(res: ApiResponse<T>): T {
         if (!res.ok) {
-            const err = res.data as { error?: string; error_code?: unknown; code?: unknown };
+            const err = res.data as { error?: string };
             const msg = typeof err?.error === "string" && err.error.trim() ? err.error.trim() : httpErrorMessage(res.status);
-            const code = typeof err?.error_code === "string" && err.error_code ? err.error_code
-                : typeof err?.code === "string" && err.code ? err.code : undefined;
-            throw new ApiError(msg, res.status, code);
+            throw new ApiError(msg, res.status, apiErrorCode(res.data));
         }
         return res.data;
     }

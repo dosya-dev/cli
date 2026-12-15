@@ -1,6 +1,6 @@
 import { createClient } from "../client";
 import { requireAuth } from "../config";
-import { printJson, fatal, fatalError, log, EXIT } from "../output";
+import { printJson, fatal, fatalError, log, targetFailureOutcome, EXIT } from "../output";
 import { confirm } from "../prompt";
 import { Resolver, type Resolved } from "../resolver";
 
@@ -119,6 +119,7 @@ export async function rm(args: string[], flags: Record<string, string>): Promise
 
     let deleted = 0;
     const failures: { target: string; error: string }[] = [];
+    const errors: unknown[] = [];
 
     // Files: batch-delete groups with a known workspace (grouped by
     // workspace), else a single DELETE per file (with the second DELETE for
@@ -145,6 +146,7 @@ export async function rm(args: string[], flags: Record<string, string>): Promise
         }
     } catch (err) {
         failures.push({ target: "files", error: (err as Error).message });
+        errors.push(err);
     }
 
     // Folders: one DELETE each (recursive soft-delete server-side).
@@ -154,15 +156,19 @@ export async function rm(args: string[], flags: Record<string, string>): Promise
             deleted++;
         } catch (err) {
             failures.push({ target: fld.name, error: (err as Error).message });
+            errors.push(err);
         }
     }
 
+    // A paused service exits 75 and --json carries the standard failure
+    // fields, as every other command does; see targetFailureOutcome.
+    const outcome = failures.length > 0 ? targetFailureOutcome(failures, errors, deleted) : null;
     if (isJson) {
-        printJson({ ok: failures.length === 0, deleted, permanent: isPermanent, failures });
+        printJson({ ...(outcome ? outcome.json : { ok: true }), deleted, permanent: isPermanent, failures });
     } else {
         for (const fail of failures) console.error(`Failed: ${fail.target}: ${fail.error}`);
         log(isPermanent ? `Permanently deleted ${deleted} item(s).` : `Deleted ${deleted} item(s) (recoverable).`);
     }
 
-    if (failures.length > 0) process.exit(EXIT.ERROR);
+    if (outcome) process.exit(outcome.exitCode);
 }

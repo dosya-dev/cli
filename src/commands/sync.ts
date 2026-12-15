@@ -171,7 +171,8 @@ Run flags:
   --json              One object per pair: status (ok, partial, failed), counts,
                       failures, and "files" with each action's own outcome
   --allow-deletes     Apply deletions the safety check held back. When a run
-                      would delete more than half of the tracked files, those
+                      would delete more than half of the tracked files, or
+                      every tracked file is gone from one side, those
                       deletions are held and reported instead; they stay
                       pending until you confirm them with this flag or bring
                       the files back.
@@ -344,6 +345,15 @@ function describeUnreadable(paths: string[]): string | null {
         + `Files there were not synced, and nothing on dosya was deleted because of them.`;
 }
 
+/** One line for local paths the scan left out (too deep, too large), or null. */
+function describeSkippedLocal(items: { path: string; reason: string }[]): string | null {
+    if (items.length === 0) return null;
+    const shown = items.slice(0, 5).map(s => `${s.path} (${s.reason === "too-deep" ? "folder nested too deep" : "file over 100 GB"})`).join(", ")
+        + (items.length > 5 ? ` (+${items.length - 5} more)` : "");
+    return `skipped ${items.length} local path${items.length === 1 ? "" : "s"}: ${shown}. `
+        + `Files there were not synced, and nothing on dosya was deleted because of them.`;
+}
+
 /** One line for push-mode files whose server copy changed and was not downloaded, or null. */
 function describeDiverged(items: { relPath: string }[], mode: SyncMode): string | null {
     if (items.length === 0) return null;
@@ -418,10 +428,13 @@ async function syncRun(rest: string[], flags: Record<string, string>): Promise<v
             : {};
         const unreadableNote = describeUnreadable(res.unreadable);
         if (unreadableNote && !json) console.error(`[${p.id}] ${unreadableNote}`);
+        const skippedLocalNote = describeSkippedLocal(res.skippedLocal);
+        if (skippedLocalNote && !json) console.error(`[${p.id}] ${skippedLocalNote}`);
         const divergedNote = describeDiverged(res.diverged, p.syncMode);
         if (divergedNote && !json) console.error(`[${p.id}] ${divergedNote}`);
         const extraJson = {
             ...(res.unreadable.length > 0 ? { unreadable_local: res.unreadable } : {}),
+            ...(res.skippedLocal.length > 0 ? { skipped_local: res.skippedLocal } : {}),
             ...(res.diverged.length > 0 ? { remote_changed_not_downloaded: res.diverged.map(d => d.relPath) } : {}),
         };
         if (dryRun) {

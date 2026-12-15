@@ -14,7 +14,8 @@ import { Resolver } from "../resolver";
 import { loadSyncConfig, pairExcludes } from "../sync/config";
 import { scanLocal } from "../sync/scan";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
-import { compareTrees, indexRemote, type CompareResult, type LocalFile } from "../compare";
+import { compareFile, compareTrees, indexRemote, pathKey, type CompareResult, type LocalFile } from "../compare";
+import type { RemoteFile } from "../sync/types";
 
 const HELP = `Check that a local folder is safely on dosya.dev.
 
@@ -33,21 +34,26 @@ Flags:
                       matches (exit 0 instead of 6). Not proof: a different
                       file of the same size passes
   --strict            Also fail on files that exist only on dosya
+  --hash-wait <secs>  When dosya is still hashing files that just landed,
+                      wait up to this long for it before reporting
+                      (default 120, 0 = do not wait)
   --parallel, -c <n>  Files hashed at once (default 4, max 16)
   --json, -j          Output as JSON
 
 Results:
   identical      same size and SHA-256
-  size only      same size; dosya has not hashed this file yet
+  still hashing  same size; dosya is still hashing this file (it landed
+                 recently). Run verify again in a few minutes
+  size only      same size; dosya has no hash for this file
   different      size or SHA-256 differs
   missing        not on dosya at this path
   only on dosya  on dosya but not in the local folder (fine for push-safe)
 
 Exit codes:
   0 every local file is identical
-  6 files are missing, different, or only matched by size (dosya has not
-    hashed them yet), or a local folder could not be read (with --strict:
-    also files only on dosya)
+  6 files are missing, different, or only matched by size (dosya has no
+    hash for them, or is still hashing them after --hash-wait), or a local
+    folder could not be read (with --strict: also files only on dosya)
   1 the check could not run (for example, an incomplete listing)
 
 Note: 'dosya upload -r ./photos' puts the files in a folder named "photos".
@@ -67,17 +73,20 @@ const LIST_LIMIT = 50;
 
 export interface VerifySummary {
     identical: number;
+    /** Every same-size file without a server hash, still hashing or not. */
     size_only: number;
+    /** The part of size_only that dosya is still hashing. */
+    hash_pending: number;
     different: number;
     missing: number;
     only_on_dosya: number;
 }
 
 export function summarize(results: CompareResult[], extra: unknown[]): VerifySummary {
-    const s: VerifySummary = { identical: 0, size_only: 0, different: 0, missing: 0, only_on_dosya: extra.length };
+    const s: VerifySummary = { identical: 0, size_only: 0, hash_pending: 0, different: 0, missing: 0, only_on_dosya: extra.length };
     for (const r of results) {
         if (r.verdict === "match") s.identical++;
-        else if (r.verdict === "size-match") s.size_only++;
+        else if (r.verdict === "size-match") { s.size_only++; if (r.hashPending) s.hash_pending++; }
         else if (r.verdict === "different") s.different++;
         else s.missing++;
     }
@@ -100,6 +109,65 @@ export function verifyExitCode(s: VerifySummary, strict: boolean, acceptSizeOnly
     return EXIT.OK;
 }
 
+/** Default for --hash-wait, in seconds. */
+export const DEFAULT_HASH_WAIT_SECONDS = 120;
+const MAX_HASH_WAIT_SECONDS = 3600;
+
+/** Pauses between listings while dosya is still hashing; the last one repeats. */
+export const HASH_WAIT_STEPS_MS = [5_000, 10_000, 15_000, 20_000, 30_000];
+
+export function parseHashWait(raw: string | undefined): number {
+    if (raw === undefined) return DEFAULT_HASH_WAIT_SECONDS;
+    const n = Number(raw);
+    if (raw.trim() === "" || !Number.isInteger(n) || n < 0) {
+        fatal(`Invalid --hash-wait: ${raw}. Use a whole number of seconds (0 = do not wait).`, EXIT.USAGE);
+    }
+    return Math.min(MAX_HASH_WAIT_SECONDS, n);
+}
+
+/**
+ * A file that landed moments ago has no server hash yet; dosya computes it
+ * seconds to a couple of minutes later. Instead of reporting such a file as
+ * unproven straight after an upload, list again with growing pauses until
+ * dosya has hashed every one of them or `budgetMs` of waiting is used up.
+ * Only the files still pending are compared again. Results that are not
+ * pending are returned untouched.
+ */
+export async function settlePendingHashes(
+    results: CompareResult[],
+    locals: Map<string, LocalFile>,
+    opts: {
+        budgetMs: number;
+        relist: () => Promise<Map<string, RemoteFile>>;
+        sleep?: (ms: number) => Promise<void>;
+        hashFn?: (p: string) => Promise<string>;
+        onWait?: (pending: number, waitedMs: number) => void;
+    },
+): Promise<{ results: CompareResult[]; waitedMs: number }> {
+    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)));
+    let current = results;
+    let waitedMs = 0;
+    let step = 0;
+    for (;;) {
+        const pending = current.filter(r => r.verdict === "size-match" && r.hashPending);
+        if (pending.length === 0 || waitedMs >= opts.budgetMs) break;
+        const delay = Math.min(HASH_WAIT_STEPS_MS[Math.min(step, HASH_WAIT_STEPS_MS.length - 1)], opts.budgetMs - waitedMs);
+        step++;
+        opts.onWait?.(pending.length, waitedMs);
+        await sleep(delay);
+        waitedMs += delay;
+        const remote = await opts.relist();
+        const again = new Map<string, CompareResult>();
+        for (const r of pending) {
+            const local = locals.get(pathKey(r.relPath));
+            if (!local) continue;
+            again.set(r.relPath, await compareFile(local, remote.get(pathKey(r.relPath)), { hashFn: opts.hashFn }));
+        }
+        current = current.map(r => again.get(r.relPath) ?? r);
+    }
+    return { results: current, waitedMs };
+}
+
 function parseConcurrency(raw: string | undefined): number {
     if (raw === undefined) return 4;
     const n = Number(raw);
@@ -115,6 +183,7 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
     const sizeOnly = flags["size-only"] !== undefined;
     const acceptSizeOnly = sizeOnly || flags["size-only-ok"] !== undefined;
     const concurrency = parseConcurrency(flags.parallel ?? flags.connections);
+    const hashWaitSeconds = parseHashWait(flags["hash-wait"]);
 
     const { apiKey, apiBase, config } = await requireAuth(flags.key);
     const client = createClient(apiBase, apiKey);
@@ -160,20 +229,38 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
             if (!e.isDir) locals.push({ relPath, absPath: join(localRoot, relPath), size: e.size });
         }
 
+        const syncRemote = new SyncRemote(client, workspaceId);
+        const listRemote = async () => {
+            const snap = await syncRemote.snapshot(remoteFolderId, { hashes: !sizeOnly });
+            if (snap.truncated) {
+                progressEnd();
+                fatal("dosya returned an incomplete listing, so the result would not be reliable. Try again in a minute.", EXIT.ERROR);
+            }
+            return indexRemote(buildRemotePaths(snap.files, snap.folders, remoteFolderId).values());
+        };
         progress("Reading the listing from dosya...");
-        const snap = await new SyncRemote(client, workspaceId).snapshot(remoteFolderId, { hashes: !sizeOnly });
-        if (snap.truncated) {
-            progressEnd();
-            fatal("dosya returned an incomplete listing, so the result would not be reliable. Try again in a minute.", EXIT.ERROR);
-        }
-        const remote = indexRemote(buildRemotePaths(snap.files, snap.folders, remoteFolderId).values());
+        const remote = await listRemote();
 
         let checked = 0;
-        const { results, extra } = await compareTrees(locals, remote, {
+        const compared = await compareTrees(locals, remote, {
             sizeOnly,
             concurrency,
             onFile: () => { checked++; progress(`Checking files ${checked}/${locals.length}...`); },
         });
+        const extra = compared.extra;
+        let results = compared.results;
+        let hashWaitedMs = 0;
+        // Files that just landed: give dosya a bounded time to hash them.
+        // Not with --size-only-ok, which already accepts them as they are.
+        if (!acceptSizeOnly && hashWaitSeconds > 0 && results.some(r => r.hashPending)) {
+            const settled = await settlePendingHashes(results, new Map(locals.map(l => [pathKey(l.relPath), l])), {
+                budgetMs: hashWaitSeconds * 1000,
+                relist: listRemote,
+                onWait: (n, waited) => progress(`dosya is still hashing ${n} file(s) that just landed; waiting (${Math.round(waited / 1000)}s of up to ${hashWaitSeconds}s)...`),
+            });
+            results = settled.results;
+            hashWaitedMs = settled.waitedMs;
+        }
         progressEnd();
 
         const summary = summarize(results, extra);
@@ -199,12 +286,23 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
                     ...(r.remoteHash ? { remote_sha256: r.remoteHash } : {}),
                 })),
                 size_only: results.filter(r => r.verdict === "size-match").map(r => r.relPath),
+                // The part of size_only that dosya is still hashing (it landed
+                // recently): run verify again later. The rest of size_only
+                // has no hash coming.
+                hash_pending: results.filter(r => r.verdict === "size-match" && r.hashPending).map(r => r.relPath),
+                hash_waited_seconds: Math.round(hashWaitedMs / 1000),
                 only_on_dosya: extra.map(e => e.relPath),
             });
         } else {
             log(`Checked ${locals.length} file(s) in ${localRoot} against ${label}`);
             log(`  ${summary.identical} identical${sizeOnly ? "" : " (SHA-256)"}`);
-            if (summary.size_only > 0) log(`  ${summary.size_only} same size${sizeOnly ? "" : ", not hashed on dosya yet"}`);
+            if (sizeOnly) {
+                if (summary.size_only > 0) log(`  ${summary.size_only} same size`);
+            } else {
+                if (summary.hash_pending > 0) log(`  ${summary.hash_pending} same size, dosya is still hashing them`);
+                const noHash = summary.size_only - summary.hash_pending;
+                if (noHash > 0) log(`  ${noHash} same size, no hash on dosya`);
+            }
             log(`  ${summary.different} different`);
             log(`  ${summary.missing} missing on dosya`);
             if (summary.only_on_dosya > 0) log(`  ${summary.only_on_dosya} only on dosya`);
@@ -219,8 +317,11 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
             show("Different:", problems.filter(r => r.verdict === "different").map(r =>
                 r.remoteSize !== r.localSize ? `${r.relPath} (local ${r.localSize} bytes, dosya ${r.remoteSize} bytes)` : `${r.relPath} (same size, different SHA-256)`));
             if (!acceptSizeOnly) {
-                show("Matched by size only (not proven identical: dosya has not hashed them yet):",
-                    results.filter(r => r.verdict === "size-match").map(r => r.relPath));
+                const waited = hashWaitedMs > 0 ? ` (waited ${Math.round(hashWaitedMs / 1000)}s)` : "";
+                show(`Still being hashed on dosya${waited}; they landed recently, run verify again in a few minutes:`,
+                    results.filter(r => r.verdict === "size-match" && r.hashPending).map(r => r.relPath));
+                show("Matched by size only (not proven identical: dosya has no hash for them):",
+                    results.filter(r => r.verdict === "size-match" && !r.hashPending).map(r => r.relPath));
             }
             if (strict) show("Only on dosya:", extra.map(e => e.relPath));
         }

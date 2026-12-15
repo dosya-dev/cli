@@ -29,6 +29,7 @@ const VALUE_FLAGS = new Set([
     "exclude",
     "expires",
     "folder",
+    "hash-wait",
     "id",
     "key",
     "lock",

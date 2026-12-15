@@ -1,0 +1,71 @@
+import { describe, it, expect } from "bun:test";
+import { sensitiveDownloadPathReason } from "../../src/sync/sensitive-path";
+
+/**
+ * Bounty reports 2026-12-15: more files that run code when a tool reads them,
+ * which `download --recursive` and sync wrote from the server. The first list
+ * was claimed as desktop-only drift; it was already covered on both sides and
+ * stays here as a regression.
+ */
+const ALREADY_COVERED = [
+    ".opencode/plugin/x.ts", "opencode.json", ".codex/hooks.json", ".gemini/settings.json",
+    ".windsurf/rules/x.md", ".hg/hgrc", ".hgrc", ".nvim.lua",
+    ".ipython/profile_default/startup/00.py", ".julia/config/startup.jl", ".xonshrc",
+];
+
+const NEWLY_REFUSED = [
+    ".jupyter/jupyter_notebook_config.py", "jupyter_notebook_config.py", "jupyter_server_config.py",
+    "project/jupyter_lab_config.py",
+    ".vnc/xstartup", ".procmailrc", ".mailcap", ".fetchmailrc", ".muttrc", ".gnuplot",
+    ".mozilla/firefox/abc.default/user.js", ".thunderbird/abc.default/user.js",
+    ".atom/init.coffee", ".doom.d/config.el", ".spacemacs", ".spacemacs.d/init.el",
+    ".githooks/pre-commit", ".lefthook.yml", "lefthook.yml", "lefthook-local.yml", ".lefthook/pre-commit/x.sh",
+    ".pre-commit-config.yaml",
+    ".continue/config.json", ".continue/mcpServers/x.yaml", ".roo/mcp.json", ".kiro/settings/mcp.json",
+    ".amazonq/mcp.json",
+    "dosya.code-workspace", "project/App.Code-Workspace",
+    ".terraformrc", "terraform.rc",
+    ".github/workflows/ci.yml", "project/.github/workflows/release.yaml", ".github/actions/setup/action.yml",
+    ".gitea/workflows/ci.yml", ".forgejo/workflows/ci.yml",
+    ".gitlab-ci.yml", ".circleci/config.yml", ".circleci/x.sh", ".travis.yml", "bitbucket-pipelines.yml",
+    "azure-pipelines.yml",
+    ".nvm/nvm.sh", ".nvm/versions/node/v22/bin/node", ".sdkman/bin/sdkman-init.sh", ".asdf/asdf.sh",
+    ".rvm/scripts/rvm", ".pyenv/shims/python", ".rbenv/shims/ruby", ".nodenv/shims/node",
+    ".volta/bin/node", ".rustup/settings.toml", ".bun/bin/bun", ".deno/bin/deno",
+    "ansible.cfg", ".ansible.cfg", ".ansible/plugins/callback/x.py",
+];
+
+describe("2026-12-15 auto-run names", () => {
+    it("still refuses the names claimed as desktop-only drift", () => {
+        for (const p of ALREADY_COVERED) expect(sensitiveDownloadPathReason(p), p).not.toBeNull();
+    });
+
+    it("refuses the newly listed names, in any case and through Windows aliases", () => {
+        for (const p of NEWLY_REFUSED) {
+            expect(sensitiveDownloadPathReason(p), p).not.toBeNull();
+            expect(sensitiveDownloadPathReason(p.toUpperCase()), p.toUpperCase()).not.toBeNull();
+            expect(sensitiveDownloadPathReason(`${p}.`), `${p}.`).not.toBeNull();
+            expect(sensitiveDownloadPathReason(`x/${p}​`), `x/${p}+ZWSP`).not.toBeNull();
+        }
+        // Unicode folding: the long s folds to s.
+        expect(sensitiveDownloadPathReason(".ſdkman/bin/sdkman-init.sh")).not.toBeNull();
+    });
+
+    it("refuses the new folders as folders being created", () => {
+        for (const p of [".github/workflows", ".circleci", ".nvm", ".continue", ".githooks", ".jupyter"]) {
+            expect(sensitiveDownloadPathReason(p, { directory: true }), p).not.toBeNull();
+        }
+    });
+
+    it("leaves ordinary files and lookalikes alone", () => {
+        for (const p of [
+            "notes.txt", "src/index.ts", "workflows.md", "workflows/ci.yml", "github/workflows/ci.yml",
+            ".github/ISSUE_TEMPLATE/bug.md", ".github/CODEOWNERS", ".github/dependabot.yml",
+            "package.json", "docs/ansible.cfg.example", "terraform/main.tf", "nvm/readme.md",
+            "code-workspace.md", "notes/gitlab-ci.yml.txt", ".tool-versions", ".nvmrc",
+        ]) {
+            expect(sensitiveDownloadPathReason(p), p).toBeNull();
+        }
+        expect(sensitiveDownloadPathReason(".github", { directory: true })).toBeNull();
+    });
+});

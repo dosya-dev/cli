@@ -90,6 +90,12 @@ export interface RemoteFile {
     relPath: string;
     /** SHA-256 of the current bytes, when the listing was asked for hashes and the server has one. */
     contentHash?: string;
+    /**
+     * No hash yet, but the server says one is on its way (the bytes landed
+     * recently and are still being hashed). Absent from servers that predate
+     * the field, and for a file that will not be hashed soon.
+     */
+    hashPending?: boolean;
 }
 
 /**
@@ -120,7 +126,13 @@ export type SyncAction =
      * vanished, so the engine can keep the file tracked.
      */
     | { kind: "upload-new" | "upload-update"; relPath: string; localPath: string; folderId: string | null; remoteId?: string; remoteVanished?: true }
-    | { kind: "download-new" | "download-update"; relPath: string; remoteId: string; localPath: string; size?: number }
+    /**
+     * `expectLocal` (download-update only) is the local file the planner saw
+     * at `localPath`. If the file on disk no longer matches it when the
+     * download runs, it is not the file the plan was made for: the executor
+     * keeps it as a conflicted copy instead of writing over it.
+     */
+    | { kind: "download-new" | "download-update"; relPath: string; remoteId: string; localPath: string; size?: number; expectLocal?: { size: number; mtimeMs: number } }
     | { kind: "delete-local"; localPath: string; remoteId: string; relPath: string }
     | { kind: "delete-remote"; remoteId: string; relPath: string }
     | { kind: "move-local"; fromPath: string; toPath: string; remoteId: string }

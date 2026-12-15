@@ -2,6 +2,8 @@ import { basename } from "path";
 import type { DosyaClient } from "./client";
 import type { FileProgress, ProgressFactory } from "./progress";
 import { debug } from "./output";
+import { fileIdentity, FileChangedDuringUploadError, type FileIdentity } from "./multipart";
+import { changeSince, HASH_MISMATCH, hashMismatchError } from "./upload-guard";
 
 /**
  * Many small files in one request, via `POST /api/upload/batch`.
@@ -114,17 +116,6 @@ export function planBatches(
     return batches;
 }
 
-/** One `Content-Disposition` part, prebuilt so the encoder stays readable. */
-interface Part {
-    header: string;
-    /** Absent for the manifest part, which is inline text. */
-    file?: BatchFile;
-    /** Only for the manifest part. */
-    text?: string;
-    /** The progress ticket to feed while this part's bytes are on the wire. */
-    ticket?: FileProgress;
-}
-
 const CRLF = "\r\n";
 
 /**
@@ -142,44 +133,114 @@ function partFilename(field: string): string {
     return field;
 }
 
+/** One file part of a batch request. */
+interface FilePart {
+    field: string;
+    file: BatchFile;
+    /** The progress ticket to feed while this part's bytes are on the wire. */
+    ticket?: FileProgress;
+}
+
+/** What the encoder learned about one file while it sent it. */
+type SentState =
+    /** Sent whole, from one state of the file; the digest is of the bytes sent. */
+    | { sha256: string }
+    /** Changed (or unreadable) while it was read; left out of the manifest. */
+    | { changed: string };
+
+/** Every file in the batch changed while it was read, so nothing may be committed. */
+class NothingToCommit extends Error {}
+
+/**
+ * The request body: every file part first, then the manifest.
+ *
+ * The manifest goes LAST so it can carry the SHA-256 of the bytes that were
+ * actually sent, computed while they streamed - no second read of the file and
+ * no whole batch held in memory. The server parses the full body before it
+ * reads any field, so the order of the parts does not matter to it, and it
+ * refuses an entry whose bytes do not match the digest.
+ *
+ * Each file's identity is taken before its bytes are read and again after. A
+ * file that changed in between (a same-length rewrite included) may have been
+ * sent as a mixture of two versions whose digest would still match, so it is
+ * left out of the manifest: the server stores only the entries the manifest
+ * names, and that file is reported as failed with nothing stored.
+ */
 function encodeMultipart(
     boundary: string,
-    parts: Part[],
+    parts: FilePart[],
+    manifestFor: (sent: Map<string, SentState>) => unknown | null,
+    sent: Map<string, SentState>,
 ): ReadableStream<Uint8Array> {
     const enc = new TextEncoder();
     let i = 0;
 
     return new ReadableStream<Uint8Array>({
         async pull(controller) {
-            if (i >= parts.length) {
-                controller.enqueue(enc.encode(`--${boundary}--${CRLF}`));
+            const finish = () => {
+                const manifest = manifestFor(sent);
+                if (manifest === null) {
+                    controller.error(new NothingToCommit("every file changed while it was being read"));
+                    return;
+                }
+                controller.enqueue(enc.encode(
+                    `--${boundary}${CRLF}`
+                    + `Content-Disposition: form-data; name="manifest"${CRLF}`
+                    + `Content-Type: application/json${CRLF}${CRLF}`
+                    + JSON.stringify(manifest) + CRLF
+                    + `--${boundary}--${CRLF}`,
+                ));
                 controller.close();
-                return;
-            }
+            };
 
-            const part = parts[i++];
-            controller.enqueue(enc.encode(part.header));
+            if (i >= parts.length) return finish();
 
-            if (part.text !== undefined) {
-                controller.enqueue(enc.encode(part.text));
-            } else if (part.file) {
-                // Streamed rather than read whole: a 48 MB batch must not
-                // become 48 MB of resident memory on a small VPS, and with
-                // several batches in flight it would be that many times over.
-                const reader = Bun.file(part.file.path).stream().getReader();
+            // A pull that enqueues nothing is not called again, so a file
+            // that is skipped moves straight on to the next one here.
+            let part: FilePart;
+            let before: FileIdentity;
+            for (;;) {
+                part = parts[i++];
                 try {
-                    for (;;) {
-                        const { done, value } = await reader.read();
-                        if (done) break;
-                        controller.enqueue(value);
-                        part.ticket?.update(value.byteLength);
-                    }
-                } finally {
-                    reader.releaseLock();
+                    before = fileIdentity(part.file.path);
+                    break;
+                } catch (err) {
+                    // Gone or unreadable before a byte was sent: no part at all.
+                    sent.set(part.field, { changed: `it can no longer be read (${(err as Error).message})` });
+                    if (i >= parts.length) return finish();
                 }
             }
 
+            controller.enqueue(enc.encode(
+                `--${boundary}${CRLF}`
+                + `Content-Disposition: form-data; name="${part.field}"; filename="${partFilename(part.field)}"${CRLF}`
+                + `Content-Type: application/octet-stream${CRLF}${CRLF}`,
+            ));
+
+            // Streamed rather than read whole: a 48 MB batch must not become
+            // 48 MB of resident memory on a small VPS, and with several
+            // batches in flight it would be that many times over. Hashed as
+            // it goes, so the digest is of exactly these bytes.
+            const hasher = new Bun.CryptoHasher("sha256");
+            let bytes = 0;
+            const reader = Bun.file(part.file.path).stream().getReader();
+            try {
+                for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    hasher.update(value);
+                    bytes += value.byteLength;
+                    controller.enqueue(value);
+                    part.ticket?.update(value.byteLength);
+                }
+            } finally {
+                reader.releaseLock();
+            }
             controller.enqueue(enc.encode(CRLF));
+
+            const change = changeSince(part.file.path, before)
+                ?? (bytes !== before.size ? `${bytes} bytes were read from a ${before.size}-byte file` : null);
+            sent.set(part.field, change ? { changed: change } : { sha256: hasher.digest("hex") });
         },
     });
 }
@@ -196,6 +257,10 @@ interface BatchResponse {
  * and the caller reports them individually. A transport failure or a whole-
  * request refusal (a bad workspace, no permission, a body the route would not
  * parse) does throw, because that is not one file's problem.
+ *
+ * A file that changed while it was read is a per-file failure with nothing
+ * stored (see encodeMultipart), and so is one the server refused because its
+ * bytes did not match the digest sent with them.
  */
 export async function uploadBatch(
     client: DosyaClient,
@@ -207,46 +272,42 @@ export async function uploadBatch(
     const boundary = `----dosya${crypto.randomUUID().replace(/-/g, "")}`;
 
     const tickets = new Map<string, FileProgress>();
-    const parts: Part[] = [];
-
-    const manifest = {
-        workspace_id: workspaceId,
-        // No region here: the server stamps every file with the workspace's
-        // own location, so the client has nothing to offer and nothing to get
-        // wrong.
-        files: files.map((f, idx) => ({
-            name: f.name,
-            folder_id: f.folderId,
-            file_id: null,
-            field: `f${idx}`,
-        })),
-    };
-
-    parts.push({
-        header: `--${boundary}${CRLF}`
-            + `Content-Disposition: form-data; name="manifest"${CRLF}`
-            + `Content-Type: application/json${CRLF}${CRLF}`,
-        text: JSON.stringify(manifest),
-    });
-
-    files.forEach((f, idx) => {
+    const parts: FilePart[] = files.map((f, idx) => {
         const field = `f${idx}`;
         const ticket = progressFor ? progressFor(f.name, f.size) : undefined;
         if (ticket) tickets.set(field, ticket);
-        parts.push({
-            header: `--${boundary}${CRLF}`
-                + `Content-Disposition: form-data; name="${field}"; filename="${partFilename(field)}"${CRLF}`
-                + `Content-Type: application/octet-stream${CRLF}${CRLF}`,
-            file: f,
-            ticket,
-        });
+        return { field, file: f, ticket };
     });
+
+    const sent = new Map<string, SentState>();
+    const manifestFor = (state: Map<string, SentState>) => {
+        const entries = parts.flatMap(p => {
+            const s = state.get(p.field);
+            if (!s || !("sha256" in s)) return [];
+            return [{
+                name: p.file.name,
+                folder_id: p.file.folderId,
+                file_id: null,
+                field: p.field,
+                sha256: s.sha256,
+            }];
+        });
+        if (entries.length === 0) return null;
+        // No region here: the server stamps every file with the workspace's
+        // own location, so the client has nothing to offer and nothing to get
+        // wrong.
+        return { workspace_id: workspaceId, files: entries };
+    };
+
+    /** The outcome for a file the encoder left out of the manifest. */
+    const changedOutcome = (f: BatchFile, what: string): BatchOutcome =>
+        ({ file: f, ok: false, error: new FileChangedDuringUploadError(f.path, what).message });
 
     let res;
     try {
         res = await client.request<BatchResponse>("/api/upload/batch", {
             method: "POST",
-            rawBody: encodeMultipart(boundary, parts),
+            rawBody: encodeMultipart(boundary, parts, manifestFor, sent),
             headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
             timeout: timeoutMs,
         });
@@ -254,6 +315,12 @@ export async function uploadBatch(
         // Every ticket in this batch has to give its bytes back, or the
         // aggregate bar keeps counting a transfer that did not happen.
         for (const t of tickets.values()) t.clear();
+        // The request was abandoned on purpose: every file changed while it
+        // was read, so there was nothing to commit. Those are per-file
+        // failures, not a reason to send the files again another way.
+        if (parts.length > 0 && parts.every(p => { const s = sent.get(p.field); return s && "changed" in s; })) {
+            return parts.map(p => changedOutcome(p.file, (sent.get(p.field) as { changed: string }).changed));
+        }
         throw err;
     }
 
@@ -265,10 +332,16 @@ export async function uploadBatch(
 
     const byField = new Map((res.data.results ?? []).map(r => [r.field, r]));
 
-    return files.map((f, idx) => {
-        const field = `f${idx}`;
-        const r = byField.get(field);
+    return parts.map(({ field, file: f }) => {
         const ticket = tickets.get(field);
+        const state = sent.get(field);
+
+        if (state && "changed" in state) {
+            ticket?.clear();
+            return changedOutcome(f, state.changed);
+        }
+
+        const r = byField.get(field);
 
         // A field the server said nothing about is not a success. It has
         // happened - a route that refuses an entry before it reaches the
@@ -286,6 +359,7 @@ export async function uploadBatch(
         }
 
         ticket?.clear();
+        if (r.error === HASH_MISMATCH) return { file: f, ok: false, error: hashMismatchError(f.path).message };
         return { file: f, ok: false, error: r.error ?? "Upload failed" };
     });
 }

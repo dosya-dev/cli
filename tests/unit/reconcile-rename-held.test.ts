@@ -58,7 +58,7 @@ describe("remote rename combined with a content change (issues 5 and 6)", () => 
         expect(acts).toEqual([
             // Written at the OLD local path (the executor downloads before it moves),
             // recorded under the new one.
-            { kind: "download-update", relPath: "b.txt", remoteId: "r1", localPath: "a.txt", size: 9 },
+            { kind: "download-update", relPath: "b.txt", remoteId: "r1", localPath: "a.txt", size: 9, expectLocal: { size: 3, mtimeMs: 100000 } },
             { kind: "move-local", fromPath: "a.txt", toPath: "b.txt", remoteId: "r1" },
         ]);
     });

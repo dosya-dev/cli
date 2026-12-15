@@ -3,6 +3,7 @@ import { mkdirSync, existsSync, writeFileSync, renameSync, unlinkSync, readFileS
 import { randomBytes } from "crypto";
 import { getConfigDir } from "../config";
 import type { SyncConfig, SyncPair } from "./types";
+import { foldName } from "./sensitive-path";
 
 /** Names never synced, regardless of a pair's user excludes. */
 export const DEFAULT_IGNORES = [
@@ -107,14 +108,16 @@ export const CASE_INSENSITIVE_FS = process.platform === "win32" || process.platf
  *   a combining accent. On filesystems that keep NFC and NFD apart this only
  *   makes an exclude catch both spellings, which errs on the side of not
  *   syncing.
- * - Full Unicode case folding when the filesystem folds case. A plain ASCII
- *   `i` flag misses `.do\u017Fyaignore` (LONG S folds to `s`) and the KELVIN
- *   SIGN (folds to `k`); upper-then-lower casing catches those and the
- *   multi-letter folds (`\u00DF` and `SS`) the regex flag cannot.
+ * - Full Unicode case folding when the filesystem folds case, through the
+ *   same foldName the sensitive-path check uses, so the two can never
+ *   disagree on which names are one. A plain ASCII `i` flag misses
+ *   `.do\u017Fyaignore` (LONG S folds to `s`) and the KELVIN SIGN (folds to
+ *   `k`), and upper-then-lower alone turned CAPITAL SHARP S (U+1E9E) into
+ *   `\u00DF` instead of `ss`, so `ma\u1E9E.txt` and `mass.txt`, one file on
+ *   APFS, were not seen as a clash.
  */
 export function foldForMatch(text: string, caseInsensitive: boolean): string {
-    const nfc = text.normalize("NFC");
-    return caseInsensitive ? nfc.toUpperCase().toLowerCase().normalize("NFC") : nfc;
+    return caseInsensitive ? foldName(text) : text.normalize("NFC");
 }
 
 /**

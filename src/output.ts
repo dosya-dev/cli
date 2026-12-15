@@ -264,6 +264,46 @@ export function jsonErrorBody(message: string, exitCode: number, err?: unknown):
     return body;
 }
 
+/**
+ * How a command that works target by target (rm, star, unstar) ends when
+ * some targets failed: the exit code, and the standard failure fields
+ * (`ok`, `error`, `exit_code`, `code`...) for its --json object.
+ *
+ * - Any target refused because the service is paused exits 75, like every
+ *   other command: the whole run is worth repeating later, and a job must
+ *   not take the pause for a permanent failure.
+ * - When nothing succeeded and every failure has the same exit code (all
+ *   auth 3, all network 4, all forbidden 5), that code is kept, so a script
+ *   can tell them apart as it can for a single-target command.
+ * - Anything else is 1.
+ *
+ * `errors[i]` is the thrown value behind `failures[i]` (undefined for a
+ * failure the CLI decided itself).
+ */
+export function targetFailureOutcome(
+    failures: { target: string; error: string }[],
+    errors: unknown[],
+    done: number,
+): { exitCode: number; json: Record<string, unknown> } {
+    const codes = failures.map((_, i) => exitCodeFor(errors[i]));
+    const pausedAt = errors.findIndex(e => e instanceof MaintenanceError);
+    let exitCode: number;
+    let lead = 0;
+    if (pausedAt >= 0) {
+        exitCode = EXIT.TEMPFAIL;
+        lead = pausedAt;
+    } else if (done === 0 && codes.length > 0 && codes.every(c => c === codes[0])) {
+        exitCode = codes[0];
+    } else {
+        exitCode = EXIT.ERROR;
+    }
+    const first = failures[lead];
+    const message = failures.length === 1
+        ? `${first.target}: ${first.error}`
+        : `${failures.length} target(s) failed; first: ${first.target}: ${first.error}`;
+    return { exitCode, json: jsonErrorBody(message, exitCode, errors[lead]) };
+}
+
 /** Print a failure: always to stderr, and with --json also as a JSON object on stdout. */
 export function printFailure(message: string, exitCode: number, err?: unknown): void {
     console.error(`error: ${message}`);

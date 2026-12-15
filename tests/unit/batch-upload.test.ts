@@ -8,6 +8,8 @@ import {
 } from "../../src/batch-upload";
 import type { FileProgress } from "../../src/progress";
 
+const sha = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
+
 function file(name: string, size: number, folderId: string | null = null): BatchFile {
     return { path: `/tmp/${name}`, name, folderId, size };
 }
@@ -108,8 +110,8 @@ describe("uploadBatch multipart encoding", () => {
         const manifest = JSON.parse(fd.get("manifest") as string);
         expect(manifest.workspace_id).toBe("ws_1");
         expect(manifest.files).toEqual([
-            { name: "a.txt", folder_id: "fld_1", file_id: null, field: "f0" },
-            { name: "b.bin", folder_id: null, file_id: null, field: "f1" },
+            { name: "a.txt", folder_id: "fld_1", file_id: null, field: "f0", sha256: sha("hello") },
+            { name: "b.bin", folder_id: null, file_id: null, field: "f1", sha256: sha("world!!") },
         ]);
         // The server stamps every file with the workspace's location; the
         // client no longer offers one.

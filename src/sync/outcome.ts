@@ -25,6 +25,8 @@ export interface CycleOutcome {
     unreadable?: string[];
     /** push / push-safe: files whose server copy changed and was not downloaded. */
     diverged?: unknown[];
+    /** Local paths the scan left out: too deep or too large (see ScanResult.skipped). */
+    skippedLocal?: unknown[];
 }
 
 export function cycleStatus(r: CycleOutcome): RunStatus {
@@ -35,6 +37,7 @@ export function cycleStatus(r: CycleOutcome): RunStatus {
     // A folder that could not be read was not synced, whatever else was.
     if ((r.unreadable?.length ?? 0) > 0) return "partial";
     if ((r.diverged?.length ?? 0) > 0) return "partial";
+    if ((r.skippedLocal?.length ?? 0) > 0) return "partial";
     return "ok";
 }
 

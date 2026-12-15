@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, unlinkSync, renameSync, statSync } from "fs";
 import type { DosyaClient } from "./client";
 import type { FileProgress } from "./progress";
-import { debug } from "./output";
+import { debug, warn } from "./output";
 import { ApiError } from "./errors";
 import { sha256File } from "./hash";
 
@@ -40,6 +40,35 @@ export function identityChange(a: FileIdentity, b: FileIdentity): string | null 
     if (a.ctimeNs !== b.ctimeNs) return "its change time changed";
     if (a.ino !== b.ino) return "it was replaced by another file";
     return null;
+}
+
+/**
+ * True when only the change time moved: same size, same modification time,
+ * same inode. Setting an extended attribute (a Finder tag, a Spotlight or
+ * backup indexer's mark) or changing permissions does exactly that without
+ * touching a byte, and so does a same-size rewrite whose modification time
+ * was put back - so this alone proves nothing either way; the bytes decide.
+ */
+export function isChangeTimeOnly(a: FileIdentity, b: FileIdentity): boolean {
+    return a.size === b.size && a.mtimeNs === b.mtimeNs && a.ino === b.ino && a.ctimeNs !== b.ctimeNs;
+}
+
+/**
+ * Read the file once, in the upload's part plan: the whole file's SHA-256 and
+ * the SHA-256 of each part in `parts`. One part in memory at a time.
+ */
+export async function hashFileParts(filePath: string, size: number, partSize: number, parts: Set<number>): Promise<{ whole: string; parts: Map<number, string> }> {
+    const file = Bun.file(filePath);
+    const whole = new Bun.CryptoHasher("sha256");
+    const out = new Map<number, string>();
+    const total = Math.max(1, Math.ceil(size / partSize));
+    for (let n = 1; n <= total; n++) {
+        const start = (n - 1) * partSize;
+        const data = new Uint8Array(await file.slice(start, Math.min(start + partSize, size)).arrayBuffer());
+        whole.update(data);
+        if (parts.has(n)) out.set(n, new Bun.CryptoHasher("sha256").update(data).digest("hex"));
+    }
+    return { whole: whole.digest("hex"), parts: out };
 }
 
 /**
@@ -276,17 +305,32 @@ function resumeStateProblem(sidecar: UploadSidecar, size: number, apiBase: strin
  * but outside the session would make the CLI call another endpoint with the
  * user's key. A sidecar that fails is ignored and the upload starts fresh.
  */
-export function loadUploadSession(filePath: string, size: number, apiBase: string, dest: UploadDestination): UploadSidecar | null {
+export function loadUploadSession(
+    filePath: string, size: number, apiBase: string, dest: UploadDestination,
+    onDiscard?: (d: DiscardedUploadSession) => void,
+): UploadSidecar | null {
     const p = sidecarPath(filePath);
     if (!existsSync(p)) return null;
 
     try {
         const sidecar = JSON.parse(readFileSync(p, "utf8")) as UploadSidecar;
+        // Only a session id of the server's shape is ever named in a URL.
+        const discardedId = typeof sidecar.session_id === "string" && SESSION_ID_RE.test(sidecar.session_id) ? sidecar.session_id : null;
+        // Written by a CLI from before change time and inode were recorded:
+        // it can never be resumed safely, but its server session may still
+        // hold an upload slot until it expires.
+        if (typeof sidecar.ctime_ns !== "string" || typeof sidecar.ino !== "string") {
+            debug(`Discarding upload sidecar for ${filePath}: written by an older CLI`);
+            removeUploadSession(filePath);
+            onDiscard?.({ sessionId: discardedId, reason: "older-cli" });
+            return null;
+        }
         const now = fileIdentity(filePath);
         if (sidecar.file_size !== size || now.size !== size || sidecar.mtime_ms !== Math.floor(Number(now.mtimeNs) / 1e6)
             || sidecar.ctime_ns !== now.ctimeNs || sidecar.ino !== now.ino) {
             debug(`Ignoring stale upload sidecar for ${filePath} (file changed)`);
             removeUploadSession(filePath);
+            onDiscard?.({ sessionId: discardedId, reason: "file-changed" });
             return null;
         }
         if (!sameDestination(sidecar.dest, dest)) {
@@ -303,6 +347,33 @@ export function loadUploadSession(filePath: string, size: number, apiBase: strin
         return sidecar;
     } catch {
         return null;
+    }
+}
+
+/** A resume sidecar that was found but cannot be continued, and was removed. */
+export interface DiscardedUploadSession {
+    /** The server session it named, when it had a well-formed one. */
+    sessionId: string | null;
+    /** "older-cli": written by a CLI version whose resume files cannot be checked; "file-changed": the file is not the one the session was opened for. */
+    reason: "older-cli" | "file-changed";
+}
+
+/**
+ * Give up on a discarded sidecar's server session, best effort, and say once
+ * that the upload starts over. Without the abort an old session kept its
+ * upload slot until the server's stale-session sweep retired it. The server
+ * answers a session that is gone, or not this account's, as success, so the
+ * call can do no harm; any failure is only logged in debug output.
+ */
+export async function abandonDiscardedSession(client: DosyaClient, filePath: string, d: DiscardedUploadSession, headers?: Record<string, string>): Promise<void> {
+    if (d.sessionId) {
+        await client.request(`/api/upload/${encodeURIComponent(d.sessionId)}`, { method: "DELETE", headers })
+            .catch((err: Error) => debug(`Could not abort the earlier upload session: ${err.message}`));
+    }
+    if (d.reason === "older-cli") {
+        warn(`${filePath}: an unfinished upload saved by an older version of the dosya CLI cannot be continued. It was discarded and the upload starts over.`);
+    } else {
+        debug(`${filePath}: the earlier unfinished upload was for different file contents; starting over`);
     }
 }
 
@@ -475,6 +546,9 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
     const limiter = new PartLimiter(opts.concurrency);
     const file = Bun.file(filePath);
     let firstError: Error | null = null;
+    // SHA-256 of the bytes each part actually carried in this run, so a
+    // change-time-only change can be checked against what was sent.
+    const sentPartHashes = new Map<number, string>();
 
     async function sendPart(partNumber: number): Promise<void> {
         await limiter.acquire();
@@ -517,6 +591,7 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
                 }
             }
 
+            sentPartHashes.set(partNumber, new Bun.CryptoHasher("sha256").update(data).digest("hex"));
             if (bar) bar.update(data.byteLength);
             debug(`Part ${partNumber}/${totalParts} stored${res.data.already_uploaded ? " (already present)" : ""}`);
         } catch (err) {
@@ -541,11 +616,45 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
     // After the last part was read and the digest finished: any write since
     // the upload began shows up here, and the session is dropped rather
     // than completed.
-    const change = identityChange(before, fileIdentity(filePath));
+    const after = fileIdentity(filePath);
+    let change = identityChange(before, after);
+    if (change && isChangeTimeOnly(before, after)) {
+        change = await changeTimeOnlyVerdict();
+    }
     if (change) {
         await client.request(`/api/upload/${encodeURIComponent(opts.sessionId)}`, { method: "DELETE", headers: opts.headers })
             .catch((err: Error) => debug(`Could not abort upload session: ${err.message}`));
         throw new FileChangedDuringUploadError(filePath, change);
+    }
+
+    /**
+     * Only the change time moved: read the file again and keep the upload
+     * when its bytes are still exactly the ones sent. Costs one extra read of
+     * the file, and only in this case. Every part must have been sent in
+     * this run (parts stored by an earlier run cannot be compared), each
+     * part must hash as it did when it was sent, the whole file must hash as
+     * the digest that goes with complete, and nothing may have changed
+     * during the check. Returns why the upload must stop, or null.
+     */
+    async function changeTimeOnlyVerdict(): Promise<string | null> {
+        const ctimeChanged = "its change time changed";
+        if (uploaded.size > 0) return `${ctimeChanged}, and parts sent by an earlier run cannot be checked again`;
+        debug(`${filePath}: only the change time moved during the upload; comparing its contents with what was sent`);
+        let now: { whole: string; parts: Map<number, string> };
+        try {
+            now = await hashFileParts(filePath, size, partSize, new Set(sentPartHashes.keys()));
+        } catch (err) {
+            return `${ctimeChanged}, and it could not be read again (${(err as Error).message})`;
+        }
+        const again = fileIdentity(filePath);
+        if (identityChange(after, again)) return "it changed again while it was being checked";
+        if (sentPartHashes.size !== totalParts) return `${ctimeChanged}, and not every part was sent`;
+        for (const [n, h] of sentPartHashes) {
+            if (now.parts.get(n) !== h) return `its contents changed (part ${n} differs from what was sent)`;
+        }
+        if (now.whole !== sha256) return "its contents changed";
+        debug(`${filePath}: contents unchanged (metadata only); completing the upload`);
+        return null;
     }
 
     const completeRes = await client.request<CompleteResponse>(resumable.complete_url, {
@@ -598,7 +707,9 @@ export interface ResumableUploadOptions {
 export async function runResumableUpload(opts: ResumableUploadOptions): Promise<{ file: UploadedFile } | { uploadUrl: string }> {
     const { client, filePath, size, dest } = opts;
     for (let fresh = false; ; fresh = true) {
-        const resumed = fresh ? null : loadUploadSession(filePath, size, client.apiBase, dest);
+        let discarded: DiscardedUploadSession | null = null;
+        const resumed = fresh ? null : loadUploadSession(filePath, size, client.apiBase, dest, (d) => { discarded = d; });
+        if (discarded) await abandonDiscardedSession(client, filePath, discarded, opts.multipart.headers);
         let session: SessionInit;
         if (resumed) {
             debug(`Reusing upload session ${resumed.session_id} for ${dest.file_name}`);

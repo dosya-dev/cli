@@ -38,6 +38,8 @@ export interface FakeSyncApi {
     /** Test helper: change an existing remote file's content (bumps updated_at + version). */
     updateRemoteFile: (fileId: string, bytes: string) => void;
     addRemoteFolderPath: (relPath: string) => string;
+    /** Test helper: rename/move a remote file to a new relPath (bumps updated_at only, as the server does). */
+    moveRemoteFile: (fileId: string, relPath: string) => void;
 }
 
 export function startFakeSyncApi(): FakeSyncApi {
@@ -295,5 +297,13 @@ export function startFakeSyncApi(): FakeSyncApi {
             f.current_version += 1;
         },
         addRemoteFolderPath: (relPath: string) => ensureFolderPath(relPath),
+        moveRemoteFile(fileId: string, relPath: string) {
+            const f = files.get(fileId);
+            if (!f) throw new Error(`moveRemoteFile: no such file ${fileId}`);
+            const slash = relPath.lastIndexOf("/");
+            f.folder_id = slash === -1 ? null : ensureFolderPath(relPath.slice(0, slash));
+            f.name = slash === -1 ? relPath : relPath.slice(slash + 1);
+            f.updated_at = ++clock;
+        },
     };
 }

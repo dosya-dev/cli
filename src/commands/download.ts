@@ -10,7 +10,7 @@ import { Resolver } from "../resolver";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
 import { resolveRealWithinRoot, unsafeLocalPathReason, openExclusiveTemp, downloadToExclusiveTemp } from "../sync/safe-path";
 import { sensitiveDownloadPathReason } from "../sync/sensitive-path";
-import { printJson, fatal, fatalError, log, debug, EXIT } from "../output";
+import { printJson, fatal, fatalError, log, debug, targetFailureOutcome, EXIT } from "../output";
 import { sha256File } from "../hash";
 
 const HELP = `Download a file from dosya.dev.
@@ -882,11 +882,24 @@ async function downloadRecursive(
 
     let downloaded = 0;
     const failures: { file: string; error: string }[] = [];
+    const errors: unknown[] = [];
     const CHUNK = 500; // download-manifest caps at 500 ids per request
 
     for (let i = 0; i < files.length; i += CHUNK) {
         const batch = files.slice(i, i + CHUNK);
-        const urls = await remote.downloadUrls(batch.map(f => f.id));
+        let urls: Awaited<ReturnType<SyncRemote["downloadUrls"]>>;
+        try {
+            urls = await remote.downloadUrls(batch.map(f => f.id));
+        } catch (err) {
+            // Every file of this chunk failed for the same reason (a paused
+            // service, a dead key); the summary below still reports what did
+            // land, and the exit code follows the reason.
+            for (const f of batch) {
+                failures.push({ file: f.relPath, error: (err as Error).message });
+                errors.push(err);
+            }
+            continue;
+        }
         const byId = new Map(urls.map(u => [u.fileId, u]));
         for (const f of batch) {
             try {
@@ -946,18 +959,24 @@ async function downloadRecursive(
                 if (!isJson && process.stderr.isTTY) process.stderr.write(`\r  ${downloaded}/${files.length} files`);
             } catch (err) {
                 failures.push({ file: f.relPath, error: (err as Error).message });
+                errors.push(err);
             }
         }
     }
     if (!isJson && process.stderr.isTTY) process.stderr.write("\n");
 
+    // A paused service exits 75 and --json carries the standard failure
+    // fields, as every other command does; see targetFailureOutcome.
+    const outcome = failures.length > 0
+        ? targetFailureOutcome(failures.map(f => ({ target: f.file, error: f.error })), errors, downloaded)
+        : null;
     if (isJson) {
-        printJson({ ok: failures.length === 0, downloaded, failures });
+        printJson({ ...(outcome ? outcome.json : { ok: true }), downloaded, failures });
     } else {
         for (const fl of failures) console.error(`Failed: ${fl.file}: ${fl.error}`);
         log(`Downloaded ${downloaded} file(s) to ${outDir}/`);
     }
-    if (failures.length > 0) process.exit(EXIT.ERROR);
+    if (outcome) process.exit(outcome.exitCode);
 }
 
 export async function download(args: string[], flags: Record<string, string>): Promise<void> {

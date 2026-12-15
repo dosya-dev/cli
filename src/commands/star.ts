@@ -1,7 +1,7 @@
 import { createClient, type DosyaClient } from "../client";
 import { requireAuth } from "../config";
 import { ApiError } from "../errors";
-import { printTable, printJson, timeAgo, fatal, fatalError, log, EXIT } from "../output";
+import { printTable, printJson, timeAgo, fatal, fatalError, log, targetFailureOutcome, EXIT } from "../output";
 import { Resolver, type Resolved } from "../resolver";
 import { formatBytes } from "@dosya-dev/shared";
 
@@ -81,10 +81,12 @@ async function toggle(mode: "add" | "remove", args: string[], flags: Record<stri
 
     let done = 0;
     const failures: { target: string; error: string }[] = [];
+    const errors: unknown[] = [];
 
     for (const t of targets) {
         if (t.type === "folder" && t.id === "") {
             failures.push({ target: t.name, error: "cannot star the workspace root" });
+            errors.push(undefined);
             continue;
         }
         const key = t.type === "file" ? "file_id" : "folder_id";
@@ -104,16 +106,20 @@ async function toggle(mode: "add" | "remove", args: string[], flags: Record<stri
                 continue;
             }
             failures.push({ target: t.name, error: (err as Error).message });
+            errors.push(err);
         }
     }
 
+    // A paused service exits 75 and --json carries the standard failure
+    // fields, as every other command does; see targetFailureOutcome.
+    const outcome = failures.length > 0 ? targetFailureOutcome(failures, errors, done) : null;
     if (flags.json !== undefined) {
-        printJson({ ok: failures.length === 0, count: done, failures });
+        printJson({ ...(outcome ? outcome.json : { ok: true }), count: done, failures });
     } else {
         for (const f of failures) console.error(`Failed: ${f.target}: ${f.error}`);
         log(`${mode === "add" ? "Starred" : "Unstarred"} ${done} item(s).`);
     }
-    if (failures.length > 0) process.exit(EXIT.ERROR);
+    if (outcome) process.exit(outcome.exitCode);
 }
 
 export async function star(args: string[], flags: Record<string, string>): Promise<void> {

@@ -157,15 +157,21 @@ dosya upload ./archive -r --skip-existing   # Re-run a backup: send only new
 
 `--skip-existing` (with `-r`) compares each file with the one at the same path
 on dosya by size and SHA-256 and leaves out the ones that are already there.
-Changed files upload as a new version. It needs a key that can list files; if
-the listing cannot be read, nothing is uploaded.
+Changed files upload as a new version. A same-size file dosya has no hash for
+is uploaded again; one dosya is still hashing (it landed moments ago, usually
+from the previous run) is skipped. It needs a key that can list files; if the
+listing cannot be read, nothing is uploaded.
 
 Files over 50 MB use a resumable multipart upload: parts are transferred
 concurrently, retried individually, and an interrupted upload picks up where it
 stopped when you re-run the same command. Progress is tracked in a
 `<file>.dosya-upload` sidecar, which is removed on success and ignored if the
 file changes underneath it or the command names a different destination
-(workspace, folder or file). Sidecars are never uploaded by `upload -r`.
+(workspace, folder or file). A sidecar that cannot be continued (the file
+changed, or an older CLI version wrote it) is removed and its server session
+is cancelled. A change that touches only file metadata during the upload (a
+Finder tag, an indexer) does not stop it: the file is read again and the upload
+completes if its bytes are unchanged. Sidecars are never uploaded by `upload -r`.
 
 Smaller files use a single request, retried by reopening the stream.
 
@@ -233,10 +239,14 @@ dosya verify ~/Pictures ws_abc123:Backups/Pictures   # Compare a folder
 dosya verify --pair <pair-id>                        # Compare a sync pair
 dosya verify ./archive ws_abc123:archive --json      # Full lists for scripts
 dosya verify ./archive ws_abc123:archive --size-only # Fast, no hashing
+dosya verify ./archive ws_abc123:archive --hash-wait 0 # Do not wait for hashes
 ```
 
-Results: identical, same size only (dosya has not hashed that file yet),
-different, missing on dosya, and only on dosya. Exit code `6` when a file is
+Results: identical, still hashing (dosya computes a file's hash shortly after
+it lands), same size only (dosya has no hash for that file), different, missing
+on dosya, and only on dosya. When files are still being hashed, verify waits
+for them up to `--hash-wait` seconds (default 120) before it reports; `--json`
+lists them under `hash_pending`. Exit code `6` when a file is
 missing or different; with `--strict`, also for size-only matches and files
 that exist only on dosya.
 
@@ -397,6 +407,16 @@ dosya usage --json | jq '.stats | {used: .total_bytes, cap: .storage_cap_bytes}'
 
 A recursive upload exits non-zero if any file failed, so scripts can detect
 partial success.
+
+Commands that work target by target (`rm`, `mv`, `star`/`unstar`,
+`trash restore`, `trash empty`, `download -r`, `upload -r`) exit `75` when any
+target was refused because dosya is paused for maintenance, even if others went
+through; run them again later. With `--json` their output carries the standard
+`ok`, `error`, `exit_code` and `code` fields next to the per-target `failures`.
+
+An upload whose local file changes while it is being sent fails instead of
+reporting success: every file carries the SHA-256 of the bytes sent, and the
+file is checked again once the server has answered.
 
 ## Features
 

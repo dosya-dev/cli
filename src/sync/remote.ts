@@ -1,7 +1,12 @@
 import { statSync } from "fs";
-import { DosyaClient } from "../client";
+import { DosyaClient, apiErrorCode, isUploadSlotLimit } from "../client";
 import { getLongTimeout } from "../runtime";
-import { uploadMultipart, UploadSessionMismatchError, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, type ResumableInfo } from "../multipart";
+import {
+    uploadMultipart, UploadSessionMismatchError, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, type ResumableInfo,
+    SHA256_HEADER, fileIdentity, identityChange, isChangeTimeOnly, FileChangedDuringUploadError,
+    abandonDiscardedSession, type DiscardedUploadSession, type FileIdentity,
+} from "../multipart";
+import { sha256File } from "./hash";
 import { Semaphore } from "../semaphore";
 import { chunkFile } from "./chunker";
 import type { FolderNode } from "../resolver";
@@ -80,6 +85,8 @@ interface SnapshotFile {
     /** Only with `hashes: true`: SHA-256 of the current bytes, null until computed. */
     content_hash?: string | null;
     hash_status?: string;
+    /** Only with `hashes: true`: no hash yet, but one is expected soon. Absent on older servers. */
+    hash_pending?: boolean;
 }
 
 interface SnapshotResponse {
@@ -144,7 +151,7 @@ export function buildRemotePaths(files: SnapshotFile[], folders: FolderNode[], r
             updatedAt: file.updated_at,
             version: file.current_version,
             relPath,
-            ...(isSha256(file.content_hash) ? { contentHash: file.content_hash } : {}),
+            ...(isSha256(file.content_hash) ? { contentHash: file.content_hash } : file.hash_pending === true ? { hashPending: true } : {}),
         });
     }
     return out;
@@ -153,6 +160,56 @@ export function buildRemotePaths(files: SnapshotFile[], folders: FolderNode[], r
 /** True for a lowercase-hex SHA-256 digest, the format files.content_hash uses. */
 export function isSha256(v: unknown): v is string {
     return typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+}
+
+/**
+ * Whether a file whose identity moved from `before` to `after` still holds
+ * the bytes whose SHA-256 is `sha256`: null when it does, otherwise why not.
+ * The rule multipart uploads follow: any change of size, modification time
+ * or inode is a change; when only the change time moved (an extended
+ * attribute, a permission flip - or a same-size rewrite whose modification
+ * time was put back), the file is read again and its bytes decide.
+ */
+export async function contentStillMatches(localPath: string, before: FileIdentity, after: FileIdentity, sha256: string): Promise<string | null> {
+    const change = identityChange(before, after);
+    if (!change || !isChangeTimeOnly(before, after)) return change;
+    debug(`${localPath}: only the change time moved during the upload; comparing its contents with what was sent`);
+    let again: string;
+    try {
+        again = await sha256File(localPath);
+    } catch (err) {
+        return `${change}, and it could not be read again (${(err as Error).message})`;
+    }
+    if (identityChange(after, fileIdentity(localPath))) return "it changed again while it was being checked";
+    return again === sha256 ? null : "its contents changed";
+}
+
+/** Most files sent in one manifest/commit round. */
+export const COMMIT_BATCH_FILES = 1000;
+/**
+ * Most bytes sent in one manifest/commit round. The server reads small
+ * objects back at commit to check their SHA-256 and does so for a bounded
+ * number of bytes per request; rounds of this size stay inside that bound,
+ * and an interrupted push loses at most one round's uploads.
+ */
+export const COMMIT_BATCH_BYTES = 512 * 1024 * 1024;
+
+/** Split new-file uploads into manifest/commit rounds, in order, by count and by bytes. */
+export function commitBatches<T extends { size: number }>(items: T[]): T[][] {
+    const out: T[][] = [];
+    let cur: T[] = [];
+    let bytes = 0;
+    for (const item of items) {
+        if (cur.length > 0 && (cur.length >= COMMIT_BATCH_FILES || bytes + item.size > COMMIT_BATCH_BYTES)) {
+            out.push(cur);
+            cur = [];
+            bytes = 0;
+        }
+        cur.push(item);
+        bytes += item.size;
+    }
+    if (cur.length > 0) out.push(cur);
+    return out;
 }
 
 /** Map of `relPath -> folderId` for every folder under the pair's root. */
@@ -166,6 +223,20 @@ export function remoteFolderPaths(folders: FolderNode[], rootFolderId: string | 
     return out;
 }
 
+/**
+ * A single-PUT upload the server accepted, but the local file changed while
+ * (or right after) it was sent. The server holds a version, so `result` is
+ * kept for the state; the action still fails, so the run does not report the
+ * file as synced, and the next run uploads the file as it now is.
+ */
+export class ChangedAfterUploadError extends FileChangedDuringUploadError {
+    constructor(filePath: string, what: string, readonly result: UploadResult) {
+        super(filePath, what);
+        this.name = "ChangedAfterUploadError";
+        this.message = `${filePath} changed while it was being uploaded (${what}). The copy sent may not match the file; it is uploaded again on the next run.`;
+    }
+}
+
 export class SyncRemote {
     private region?: string;
 
@@ -174,11 +245,12 @@ export class SyncRemote {
     private async req<T>(path: string, opts: { method: string; body?: unknown } = { method: "GET" }): Promise<T> {
         const res = await this.client.request<T>(path, { ...opts, headers: SYNC_HEADER });
         if (!res.ok) {
-            const e = res.data as unknown as { error?: string; error_code?: string };
+            const e = res.data as unknown as { error?: string };
             // An ApiError, not a bare Error: the status and the server's
-            // error_code are what tell "wait for an upload slot" apart from a
-            // refusal (see initWithSlotWait).
-            throw new ApiError(e?.error ?? `HTTP ${res.status} for ${path}`, res.status, e?.error_code);
+            // machine code are what tell "wait for an upload slot" apart from
+            // a refusal (see initWithSlotWait). Read the way every other
+            // command reads it (`error_code`, else `code`).
+            throw new ApiError(e?.error ?? `HTTP ${res.status} for ${path}`, res.status, apiErrorCode(res.data));
         }
         return res.data;
     }
@@ -212,8 +284,7 @@ export class SyncRemote {
             try {
                 return await this.req<T>("/api/upload/init", { method: "POST", body });
             } catch (err) {
-                const isSlotLimit = err instanceof ApiError && err.code === "concurrent_upload_limit";
-                if (!isSlotLimit || attempt >= SLOT_WAIT_DELAYS.length) throw err;
+                if (!isUploadSlotLimit(err) || attempt >= SLOT_WAIT_DELAYS.length) throw err;
                 debug(`sync: no upload slot for ${name}; waiting ${SLOT_WAIT_DELAYS[attempt]}ms`);
                 await Bun.sleep(SLOT_WAIT_DELAYS[attempt]);
             }
@@ -277,13 +348,11 @@ export class SyncRemote {
         // sync (thousands of new files) must be chunked or it's rejected wholesale.
         // Committing each batch also means an interrupted run resumes: the server
         // dedups already-committed files out of the next manifest.
-        const BATCH = 1000;
         let committed = 0;
         let putDone = 0;
         const files: UploadedNewFile[] = [];
 
-        for (let start = 0; start < items.length; start += BATCH) {
-            const slice = items.slice(start, start + BATCH);
+        for (const slice of commitBatches(items)) {
 
             const manifest = await this.req<{
                 uploads: { relPath: string; fileId: string; r2Key: string; name: string; url: string; size: number; folderId: string | null; contentType: string; ext: string | null }[];
@@ -320,7 +389,10 @@ export class SyncRemote {
                 if (skipsBelievable) opts.onSkip?.(i.relPath);
                 else opts.onError?.(i.relPath, new Error("not uploaded: the server returned neither an upload slot nor a refusal for this file. It is tried again on the next run."));
             }
-            type CommitFile = { file_id: string; r2_key: string; name: string; size: number; folder_id: string | null; content_type: string; ext: string | null };
+            // `sha256` is the digest of the exact bytes PUT. A server that
+            // knows the field reads the stored object back, refuses it when
+            // it differs and stores the hash at once; an older one ignores it.
+            type CommitFile = { file_id: string; r2_key: string; name: string; size: number; folder_id: string | null; content_type: string; ext: string | null; sha256: string };
             type PutOutcome = { cf: CommitFile; relPath: string };
 
             const results = await Promise.all((manifest.uploads ?? []).map(u => sem.run(async (): Promise<PutOutcome | null> => {
@@ -330,15 +402,24 @@ export class SyncRemote {
                     // Buffer the file rather than passing the BunFile directly - a
                     // BunFile as a fetch body segfaults the compiled binary (Bun bug),
                     // and a known Content-Length is what R2's presigned PUT expects.
+                    // The buffer is hashed, so the digest is of exactly the bytes
+                    // sent; the identity checks on either side of the read tell
+                    // whether those bytes are one state of the file.
+                    const before = fileIdentity(item.localPath);
+                    if (before.size !== item.size) throw new FileChangedDuringUploadError(item.localPath, `it is ${before.size} bytes, the upload was opened for ${item.size}`);
+                    const body = await Bun.file(item.localPath).arrayBuffer();
+                    const sha256 = new Bun.CryptoHasher("sha256").update(new Uint8Array(body)).digest("hex");
+                    const changed = await contentStillMatches(item.localPath, before, fileIdentity(item.localPath), sha256);
+                    if (changed) throw new FileChangedDuringUploadError(item.localPath, changed);
                     const res = await fetch(u.url, {
                         method: "PUT",
-                        body: await Bun.file(item.localPath).arrayBuffer(),
+                        body,
                         headers: { "Content-Type": u.contentType },
                         signal: AbortSignal.timeout(getLongTimeout(600_000)),
                     });
                     if (!res.ok) throw new Error(`R2 PUT failed for ${u.name}: HTTP ${res.status}`);
                     opts.onProgress?.(++putDone, item.size);
-                    return { cf: { file_id: u.fileId, r2_key: u.r2Key, name: u.name, size: u.size, folder_id: u.folderId, content_type: u.contentType, ext: u.ext }, relPath: u.relPath };
+                    return { cf: { file_id: u.fileId, r2_key: u.r2Key, name: u.name, size: u.size, folder_id: u.folderId, content_type: u.contentType, ext: u.ext, sha256 }, relPath: u.relPath };
                 } catch (err) {
                     opts.onError?.(u.relPath, err as Error);
                     return null;
@@ -358,7 +439,14 @@ export class SyncRemote {
                 const landed = done.filter(d => !refused.has(d.cf.file_id));
                 for (const d of done) {
                     const why = refused.get(d.cf.file_id);
-                    if (why !== undefined) opts.onError?.(d.relPath, new Error(`not committed: ${why || "refused by the server"}`));
+                    if (why === "hash_mismatch") {
+                        // The stored object is not the bytes this run read and
+                        // hashed. Nothing was committed; the next run uploads
+                        // the file again.
+                        opts.onError?.(d.relPath, new FileChangedDuringUploadError(d.relPath, "the copy dosya received does not match the checksum taken before sending"));
+                    } else if (why !== undefined) {
+                        opts.onError?.(d.relPath, new Error(`not committed: ${why || "refused by the server"}`));
+                    }
                 }
                 // `committed` is how many rows the server actually wrote. Fewer
                 // than we sent, with no refusal naming the rest, means some
@@ -410,7 +498,12 @@ export class SyncRemote {
         // `fresh` skips that: set on the one retry after the server's record
         // contradicted the sidecar.
         const dest = { workspace_id: this.workspaceId, folder_id: folderId, file_id: fileId, file_name: name };
-        const resumed = fresh ? null : loadUploadSession(localPath, size, this.client.apiBase, dest);
+        let discarded: DiscardedUploadSession | null = null;
+        const resumed = fresh ? null : loadUploadSession(localPath, size, this.client.apiBase, dest, (d) => { discarded = d; });
+        // A resume file that cannot be continued (an older CLI's, or one for
+        // other contents): give up its server session so it stops holding an
+        // upload slot, and say so once - as `dosya upload` does.
+        if (discarded) await abandonDiscardedSession(this.client, localPath, discarded, SYNC_HEADER);
         let sessionId: string;
         let uploadUrl: string;
         let resumable: ResumableInfo | null;
@@ -451,20 +544,57 @@ export class SyncRemote {
             // (one `now` per request, both branches).
             return { fileId: f.id, version: f.version ?? 1, updatedAt: typeof f.created_at === "number" ? f.created_at : null, size: f.size_bytes ?? size };
         }
+        return this.putWholeFile(localPath, name, size, mime, uploadUrl, fileId);
+    }
+
+    /**
+     * One streamed PUT of a whole file (under the server's multipart
+     * threshold), guarded the way `dosya upload` guards it: the SHA-256 of
+     * the bytes about to be sent goes in the request, so the server refuses
+     * a body that does not match it (a file rewritten while it streams)
+     * instead of storing a mixture of two versions. The file's identity is
+     * checked again once the PUT returns; a change means the bytes sent may
+     * not be the file as it now is, and the run must not call that synced.
+     */
+    private async putWholeFile(localPath: string, name: string, size: number, mime: string, uploadUrl: string, fileId: string | null): Promise<UploadResult> {
+        const before = fileIdentity(localPath);
+        if (before.size !== size) throw new FileChangedDuringUploadError(localPath, `it is ${before.size} bytes, the upload was opened for ${size}`);
+        const sha256 = await sha256File(localPath);
+        // A change while hashing: a metadata-only one (change time) is
+        // settled by the bytes, anything else stops the upload.
+        const hashedAt = fileIdentity(localPath);
+        const hashed = await contentStillMatches(localPath, before, hashedAt, sha256);
+        if (hashed) throw new FileChangedDuringUploadError(localPath, hashed);
+
         const res = await this.client.request<{ file?: { id: string; version?: number; created_at?: number; size_bytes?: number } }>(uploadUrl, {
             method: "PUT",
             rawBody: Bun.file(localPath).stream(),
-            headers: { "Content-Type": mime || "application/octet-stream", "Content-Length": String(size), ...SYNC_HEADER },
+            headers: { "Content-Type": mime || "application/octet-stream", "Content-Length": String(size), [SHA256_HEADER]: sha256, ...SYNC_HEADER },
             timeout: getLongTimeout(600_000),
         });
-        if (!res.ok) throw new Error(`Upload failed for ${name}: HTTP ${res.status}`);
+        if (!res.ok) {
+            const e = res.data as unknown as { error?: string };
+            // The server measured other bytes than the digest declared: the
+            // file changed between hashing and sending. Nothing was stored.
+            if (res.status === 400 && e?.error === "hash_mismatch") {
+                throw new FileChangedDuringUploadError(localPath, "its content no longer matches the checksum taken before sending");
+            }
+            throw new Error(`Upload failed for ${name}: HTTP ${res.status}`);
+        }
         const f = res.data?.file;
-        return {
+        const result: UploadResult = {
             fileId: f?.id ?? fileId ?? "",
             version: f?.version ?? 1,
             updatedAt: typeof f?.created_at === "number" ? f.created_at : null,
             size: f?.size_bytes ?? size,
         };
+        // The server checked the body against `sha256`, so the stored copy is
+        // the bytes hashed above. A change since then means the file is no
+        // longer that copy - unless only its change time moved and its bytes
+        // still hash the same (a Finder tag, an indexer's mark).
+        const after = await contentStillMatches(localPath, hashedAt, fileIdentity(localPath), sha256);
+        if (after) throw new ChangedAfterUploadError(localPath, after, result);
+        return result;
     }
 
     /** Upload a new version of an existing file (delegates to {@link uploadViaInit}). */

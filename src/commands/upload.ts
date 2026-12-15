@@ -1,7 +1,6 @@
 import { basename, join, relative, resolve, sep } from "path";
 import { readdirSync, statSync } from "fs";
-import { createClient, DosyaClient } from "../client";
-import { ApiError } from "../errors";
+import { createClient, DosyaClient, isUploadSlotLimit, AuthError, MaintenanceError } from "../client";
 import {
     planBatches, uploadBatch, BATCH_FILE_MAX,
     type BatchFile, type BatchOutcome,
@@ -12,11 +11,11 @@ import { ProgressBar, BatchProgress, type FileProgress, type ProgressFactory } f
 import { getLongTimeout } from "../runtime";
 import { Semaphore } from "../semaphore";
 import {
-    runResumableUpload, isCliTempName, fileIdentity, identityChange, FileChangedDuringUploadError, SHA256_HEADER,
+    runResumableUpload, isCliTempName, SHA256_HEADER,
     type ResumableInfo, type UploadedFile,
 } from "../multipart";
-import { sha256File } from "../hash";
-import { printJson, fatal, fatalError, log, debug, EXIT } from "../output";
+import { hashBetweenIdentityChecks, changeSince, FileChangedAfterSendError, HASH_MISMATCH, hashMismatchError } from "../upload-guard";
+import { printJson, fatal, fatalError, log, debug, targetFailureOutcome, exitCodeFor, printFailure, EXIT } from "../output";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
 import type { RemoteFile } from "../sync/types";
 import { compareFile, indexRemote, pathKey } from "../compare";
@@ -113,10 +112,11 @@ Flags:
   --version-of <file>    Upload as a new version of an existing file (single file)
   --skip-existing        With --recursive: skip files already on dosya with the
                          same path, size and SHA-256. Changed files upload as a
-                         new version. A file dosya has not hashed yet cannot be
+                         new version. A file dosya has no hash for cannot be
                          proven identical, so it is uploaded again (as a new
-                         version) rather than skipped. Use it to re-run a
-                         backup without re-sending everything.
+                         version) rather than skipped; one dosya is still
+                         hashing (it landed recently) is skipped. Use it to
+                         re-run a backup without re-sending everything.
   --json, -j             Output as JSON
 
 Examples:
@@ -176,20 +176,19 @@ async function putWholeFile(
 
     for (let attempt = 0; attempt <= SINGLE_PUT_RETRIES; attempt++) {
         // The digest of the bytes about to be streamed, read first (a single
-        // PUT is a file under the multipart threshold). The server checks the
-        // streamed body against it, so a file rewritten while it streams is
-        // refused instead of stored as a mixture of two versions.
-        const before = fileIdentity(filePath);
-        if (before.size !== size) throw new FileChangedDuringUploadError(filePath, `it is ${before.size} bytes, the upload was opened for ${size}`);
-        const sha256 = await sha256File(filePath);
-        const change = identityChange(before, fileIdentity(filePath));
-        if (change) throw new FileChangedDuringUploadError(filePath, change);
+        // PUT is a file under the multipart threshold) between two identity
+        // checks, so it belongs to one state of the file. The server checks
+        // the streamed body against it, so a file rewritten between hashing
+        // and sending is refused instead of stored as a mixture of two
+        // versions.
+        const { before, sha256 } = await hashBetweenIdentityChecks(filePath, size);
 
         // A fresh stream and a fresh bar on every attempt
         const bar = makeBar ? makeBar() : null;
         const stream = Bun.file(filePath).stream();
         const body: ReadableStream = bar ? stream.pipeThrough(bar.createTransform()) : stream;
 
+        let stored: UploadedFile;
         try {
             const res = await client.request<UploadResult>(uploadUrl, {
                 method: "PUT",
@@ -204,14 +203,16 @@ async function putWholeFile(
 
             if (!res.ok) {
                 const err = res.data as { error?: string };
+                // The server measured other bytes than the digest declared:
+                // the file changed between hashing and sending. Nothing was
+                // stored, and sending it again while it is written would not help.
+                if (res.status === 400 && err?.error === HASH_MISMATCH) throw hashMismatchError(filePath);
                 const message = err?.error ?? `Upload failed: ${res.status}`;
                 // 4xx is a rejection, not a blip - replaying will not help
                 if (res.status >= 400 && res.status < 500) throw new Error(message);
                 throw Object.assign(new Error(message), { retryable: true });
             }
-
-            if (bar) bar.finish();
-            return res.data.file;
+            stored = res.data.file;
         } catch (err) {
             bar?.clear();
             lastError = err as Error;
@@ -221,7 +222,20 @@ async function putWholeFile(
             if (!retryable || attempt >= SINGLE_PUT_RETRIES) throw lastError;
             debug(`Upload of ${name} failed (${lastError.message}); retrying in ${RETRY_DELAYS[attempt]}ms`);
             await Bun.sleep(RETRY_DELAYS[attempt]);
+            continue;
         }
+
+        // The digest was taken before the stream was read. Only an unchanged
+        // identity now shows the two describe the same state of the file: a
+        // same-length rewrite while the PUT streamed (or a server that did
+        // not check the digest) would otherwise end as a success.
+        const change = changeSince(filePath, before);
+        if (change) {
+            bar?.clear();
+            throw new FileChangedAfterSendError(filePath, change);
+        }
+        if (bar) bar.finish();
+        return stored;
     }
 
     throw lastError ?? new Error("Upload failed");
@@ -241,7 +255,7 @@ const SLOT_WAIT_DELAYS = [500, 1500, 3000, 5000, 8000];
  * that race was a hard per-file failure and a non-zero exit on an otherwise
  * complete upload.
  *
- * Keyed on the server's `error_code`, never its prose - see ApiError.code.
+ * Keyed on the server's machine code, never its prose - see isUploadSlotLimit.
  * Every other refusal is rethrown untouched on the first attempt: a blocked
  * extension does not become allowed by asking again.
  */
@@ -254,8 +268,7 @@ async function initWithSlotWait(
         try {
             return await client.post<InitResponse>("/api/upload/init", body);
         } catch (err) {
-            const isSlotLimit = err instanceof ApiError && err.code === "concurrent_upload_limit";
-            if (!isSlotLimit || attempt >= SLOT_WAIT_DELAYS.length) throw err;
+            if (!isUploadSlotLimit(err) || attempt >= SLOT_WAIT_DELAYS.length) throw err;
             debug(`No upload slot for ${name}; waiting ${SLOT_WAIT_DELAYS[attempt]}ms`);
             await Bun.sleep(SLOT_WAIT_DELAYS[attempt]);
         }
@@ -589,11 +602,10 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             rootTargetId = id;
         } catch (err) {
             const message = `Could not create folder "${rootName}": ${(err as Error).message}`;
-            if (isJson) {
-                printJson({ ok: false, error: message });
-                process.exit(EXIT.ERROR);
-            }
-            fatal(message);
+            // The error's own exit code: a paused service is 75, not 1.
+            const code = exitCodeFor(err);
+            printFailure(message, code, err);
+            process.exit(code);
         }
     }
 
@@ -632,6 +644,8 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     const totalFolders = subdirs.size;
     let foldersDone = 0;
     let folderFailures = 0;
+    /** Each folder failure with the error behind it, for the exit code. */
+    const folderProblems: { target: string; error: string; err?: unknown }[] = [];
     const showFolderCounter = !isJson && Boolean(process.stderr.isTTY);
     const FOLDER_LINE_WIDTH = 44;
     let lastFolderRender = 0;
@@ -673,11 +687,13 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
                 folderMap.set(dir, resolvedId);
             } else {
                 folderFailures++;
+                folderProblems.push({ target: dir, error: "the server returned no folder ID" });
                 clearFolderCounter();
                 console.error(`Warning: could not resolve folder ID for "${dir}" - its files will go to the parent folder.`);
             }
         } catch (err) {
             folderFailures++;
+            folderProblems.push({ target: dir, error: (err as Error).message, err });
             clearFolderCounter();
             console.error(`Warning: failed to create folder "${dir}": ${(err as Error).message}`);
         } finally {
@@ -739,6 +755,7 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
                     folderMap.set(dir, id);
                 } else {
                     folderFailures++;
+                    folderProblems.push({ target: dir, error: "the server returned no folder ID" });
                     clearFolderCounter();
                     console.error(`Warning: could not resolve folder ID for "${dir}" - its files will go to the parent folder.`);
                 }
@@ -777,6 +794,7 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     // same path with the same bytes. Without it, a re-run sends every file
     // again and each one becomes a new version of itself.
     const skippedFiles: string[] = [];
+    const hashPendingSkipped: string[] = [];
     let sizeOnlyResends = 0;
     if (skipExisting) {
         let remote: Map<string, RemoteFile>;
@@ -788,8 +806,9 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             // Never fall back to uploading everything: the person asked not to.
             const message = `Could not read what is already on dosya (${(err as Error).message}). Nothing was uploaded. `
                 + "An upload-only API key cannot list files; use a key that can read.";
-            if (isJson) { printJson({ ok: false, error: message }); process.exit(EXIT.ERROR); }
-            fatal(message);
+            const code = exitCodeFor(err);
+            printFailure(message, code, err);
+            process.exit(code);
         }
         const keep: string[] = [];
         const checkSem = new Semaphore(4);
@@ -801,8 +820,17 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             // different content, and skipping it left the old version as the
             // only copy while the run said it was complete. It is sent again;
             // versioning keeps the previous copy.
+            //
+            // The exception is a same-size file dosya is still hashing: the
+            // server says its bytes landed moments ago, most likely from the
+            // previous run. Sending it again would only replace it with a
+            // new version that again has no hash yet, so a run repeated
+            // within that window re-uploaded the same file every time.
             if (v.verdict === "match") {
                 skippedFiles.push(rel);
+            } else if (v.verdict === "size-match" && v.hashPending) {
+                skippedFiles.push(rel);
+                hashPendingSkipped.push(rel);
             } else {
                 if (v.verdict === "size-match") sizeOnlyResends++;
                 keep.push(fp);
@@ -815,12 +843,15 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
         allFiles.push(...ordered);
         if (!isJson) {
             const bySize = sizeOnlyResends > 0
-                ? ` (${sizeOnlyResends} of them match by size only: dosya has not hashed them yet, so they are sent again)`
+                ? ` (${sizeOnlyResends} of them match by size only: dosya has no hash for them, so they are sent again)`
                 : "";
-            log(`${skippedFiles.length} file(s) already on dosya, skipped. ${allFiles.length} to upload${bySize}.`);
+            const pending = hashPendingSkipped.length > 0
+                ? ` (${hashPendingSkipped.length} of them landed recently and dosya is still hashing them; 'dosya verify' confirms them)`
+                : "";
+            log(`${skippedFiles.length} file(s) already on dosya, skipped${pending}. ${allFiles.length} to upload${bySize}.`);
         }
         if (allFiles.length === 0) {
-            if (isJson) printJson({ uploaded: 0, failed: 0, skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), size_only_resent: 0, failures: [], files: [] });
+            if (isJson) printJson({ uploaded: 0, failed: 0, skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), hash_pending_skipped: hashPendingSkipped.sort(), size_only_resent: 0, failures: [], files: [] });
             else log("Done. Nothing new to upload.");
             return;
         }
@@ -830,6 +861,8 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     let failed = 0;
     const results: UploadResult[] = [];
     const failures: { file: string; error: string }[] = [];
+    /** The thrown value behind each entry of `failures` (undefined when none was). */
+    const failureErrors: unknown[] = [];
     const sem = new Semaphore(parallel);
 
     // N concurrent ProgressBars all rewrite the same stderr line with \r and
@@ -851,18 +884,19 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             results.push(result);
             completed++;
         } catch (err) {
-            recordFailure(fp, (err as Error).message);
+            recordFailure(fp, (err as Error).message, err);
         } finally {
             sem.release();
         }
     }
 
     /** Record a per-file failure identically however it was uploaded. */
-    function recordFailure(fp: string, message: string): void {
+    function recordFailure(fp: string, message: string, err?: unknown): void {
         failed++;
         batch?.clearLine();
         console.error(`Failed: ${basename(fp)}: ${message}`);
         failures.push({ file: relPath(fp), error: message });
+        failureErrors.push(err);
         batch?.fileFailed(screened.sizes.get(fp) ?? 0);
     }
 
@@ -932,6 +966,13 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             const outcomes = await uploadBatch(client, workspaceId, pack, batchTicket, getLongTimeout(600_000));
             for (const o of outcomes) recordBatchOutcome(o);
         } catch (err) {
+            // A paused service or a dead key refuses every file the same way
+            // through any door: sending them again one by one would only
+            // repeat the refusal once per file.
+            if (err instanceof MaintenanceError || err instanceof AuthError) {
+                for (const f of pack) recordFailure(f.path, (err as Error).message, err);
+                return;
+            }
             // The batch door refused or could not be reached as a WHOLE - an
             // older API without the route, a proxy that will not pass the body,
             // a transport failure. That is not these files' fault, so they fall
@@ -948,17 +989,23 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     await Promise.all(largeFiles.map(f => uploadWithLimit(f)));
     batch?.done();
 
+    // A paused service exits 75 and --json carries the standard failure
+    // fields, as every other command does; see targetFailureOutcome.
+    const problems = [...failures.map(f => ({ target: f.file, error: f.error })), ...folderProblems];
+    const outcome = problems.length > 0
+        ? targetFailureOutcome(problems, [...failureErrors, ...folderProblems.map(p => p.err)], completed)
+        : null;
+
     if (isJson) {
         printJson({
+            ...(outcome ? outcome.json : { ok: true }),
             uploaded: completed, failed, failures, files: results,
-            ...(skipExisting ? { skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), size_only_resent: sizeOnlyResends } : {}),
+            ...(skipExisting ? { skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), hash_pending_skipped: hashPendingSkipped.sort(), size_only_resent: sizeOnlyResends } : {}),
         });
     } else {
         log(`Done. ${completed} uploaded, ${failed} failed${skipExisting ? `, ${skippedFiles.length} skipped` : ""}.`);
     }
 
     // A partial upload must not look like success to a calling script
-    if (failed > 0 || folderFailures > 0) {
-        process.exit(EXIT.ERROR);
-    }
+    if (outcome) process.exit(outcome.exitCode);
 }
