@@ -65,6 +65,20 @@ export interface ScanOptions {
 export const MAX_DEPTH = 50;
 export const MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024; // 100 GB
 const DIR_CONCURRENCY = 16;   // directories read in parallel per level
+
+/**
+ * Whether a root-relative path lies deeper than the scan goes. A folder at
+ * depth MAX_DEPTH is the last one read, so a file inside it (MAX_DEPTH + 1
+ * path segments) is the deepest the local side can see. A server file below
+ * that would be downloaded once and then never seen by the scan again: the
+ * two sides must agree on what is syncable, so the engine leaves such files
+ * out of the plan instead (see runCycle).
+ */
+export function deeperThanScan(relPath: string): boolean {
+    let segments = 1;
+    for (let i = relPath.indexOf("/"); i !== -1; i = relPath.indexOf("/", i + 1)) segments++;
+    return segments > MAX_DEPTH + 1;
+}
 const STAT_BATCH = 256;       // files statted in parallel per batch
 
 /**

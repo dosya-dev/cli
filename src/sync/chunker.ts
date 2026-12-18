@@ -1,3 +1,4 @@
+import { sourceFile } from "../pinned-source";
 /**
  * Content-defined chunking (FastCDC-style) for block-level delta sync.
  *
@@ -102,7 +103,7 @@ export async function chunkFile(path: string, opts?: ChunkOptions): Promise<Chun
         hasher = new Bun.CryptoHasher("sha256");
     };
 
-    const reader = Bun.file(path).stream().getReader();
+    const reader = sourceFile(path).stream().getReader();
     try {
         while (true) {
             const { done, value } = await reader.read();

@@ -104,7 +104,7 @@ function seedConfig(): void {
 describe("auth login accepts the key on stdin", () => {
     it("reads the key from stdin when --key is '-'", async () => {
         const { stdout, exitCode } = await runCli(
-            ["auth", "login", "--key", "-"],
+            ["auth", "login", "--api", stub.url, "--key", "-"],
             cliEnv(),
             { ...NO_AMBIENT_KEY, stdin: "dos_FROMSTDIN0987654321\n" },
         );
@@ -117,7 +117,7 @@ describe("auth login accepts the key on stdin", () => {
 
     it("ignores surrounding whitespace from the pipe", async () => {
         const { exitCode } = await runCli(
-            ["auth", "login", "--key", "-"],
+            ["auth", "login", "--api", stub.url, "--key", "-"],
             cliEnv(),
             { ...NO_AMBIENT_KEY, stdin: "  dos_PADDED1234567890abc  \n\n" },
         );
@@ -128,7 +128,7 @@ describe("auth login accepts the key on stdin", () => {
 
     it("fails cleanly when stdin is empty", async () => {
         const { stderr, exitCode } = await runCli(
-            ["auth", "login", "--key", "-"],
+            ["auth", "login", "--api", stub.url, "--key", "-"],
             cliEnv(),
             { ...NO_AMBIENT_KEY, stdin: "" },
         );
@@ -142,7 +142,7 @@ describe("auth login accepts the key on stdin", () => {
 describe("auth login discourages the key on the command line", () => {
     it("warns when the key is passed as an argv value", async () => {
         const { stderr, exitCode } = await runCli(
-            ["auth", "login", "--key", "dos_ONARGV1234567890abcd"],
+            ["auth", "login", "--api", stub.url, "--key", "dos_ONARGV1234567890abcd"],
             cliEnv(),
             NO_AMBIENT_KEY,
         );
@@ -155,7 +155,7 @@ describe("auth login discourages the key on the command line", () => {
 
     it("does not warn when the key arrived on stdin", async () => {
         const { stderr } = await runCli(
-            ["auth", "login", "--key", "-"],
+            ["auth", "login", "--api", stub.url, "--key", "-"],
             cliEnv(),
             { ...NO_AMBIENT_KEY, stdin: "dos_FROMSTDIN0987654321\n" },
         );
@@ -164,7 +164,7 @@ describe("auth login discourages the key on the command line", () => {
     });
 
     it("recommends the environment variable ahead of --key when it cannot prompt", async () => {
-        const { stderr, exitCode } = await runCli(["auth", "login"], cliEnv(), NO_AMBIENT_KEY);
+        const { stderr, exitCode } = await runCli(["auth", "login", "--api", stub.url], cliEnv(), NO_AMBIENT_KEY);
 
         expect(exitCode).toBe(2);
         expect(stderr).toContain("DOSYA_API_KEY");

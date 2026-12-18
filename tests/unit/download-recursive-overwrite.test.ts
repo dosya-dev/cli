@@ -25,7 +25,7 @@ beforeAll(() => {
                 return Response.json({
                     ok: true,
                     files: [
-                        { id: "file_env", name: ".env", size_bytes: 15, mime_type: null, folder_id: null, updated_at: 1, current_version: 1 },
+                        { id: "file_env", name: "settings.ini", size_bytes: 15, mime_type: null, folder_id: null, updated_at: 1, current_version: 1 },
                         { id: "file_new", name: "new.txt", size_bytes: 3, mime_type: null, folder_id: null, updated_at: 1, current_version: 1 },
                     ],
                     folders: [],
@@ -38,7 +38,7 @@ beforeAll(() => {
                 return Response.json({
                     ok: true,
                     downloads: [
-                        { fileId: "file_env", url: `${base}/content/env`, name: ".env", size: 15 },
+                        { fileId: "file_env", url: `${base}/content/env`, name: "settings.ini", size: 15 },
                         { fileId: "file_new", url: `${base}/content/new`, name: "new.txt", size: 3 },
                     ],
                 });
@@ -56,7 +56,7 @@ afterAll(() => {
 
 beforeEach(() => {
     outDir = mkdtempSync(join(tmpdir(), "dosya-dl-rec-"));
-    writeFileSync(join(outDir, ".env"), "LOCAL_SENTINEL");
+    writeFileSync(join(outDir, "settings.ini"), "LOCAL_SENTINEL");
 });
 
 afterEach(() => {
@@ -75,14 +75,14 @@ describe("download --recursive does not clobber existing files", () => {
         const { stdout, exitCode } = await run([]);
         const out = JSON.parse(stdout);
 
-        expect(readFileSync(join(outDir, ".env"), "utf8")).toBe("LOCAL_SENTINEL");
-        expect(existsSync(join(outDir, ".env.dosya-partial"))).toBe(false);
+        expect(readFileSync(join(outDir, "settings.ini"), "utf8")).toBe("LOCAL_SENTINEL");
+        expect(existsSync(join(outDir, "settings.ini.dosya-partial"))).toBe(false);
         // The other files still come down.
         expect(readFileSync(join(outDir, "new.txt"), "utf8")).toBe("new");
         expect(out.ok).toBe(false);
         expect(out.downloaded).toBe(1);
         expect(out.failures).toHaveLength(1);
-        expect(out.failures[0].file).toBe(".env");
+        expect(out.failures[0].file).toBe("settings.ini");
         expect(out.failures[0].error).toContain("--force");
         expect(exitCode).not.toBe(0);
     });
@@ -91,7 +91,7 @@ describe("download --recursive does not clobber existing files", () => {
         const { stdout, exitCode } = await run(["--force"]);
         const out = JSON.parse(stdout);
 
-        expect(readFileSync(join(outDir, ".env"), "utf8")).toBe("REMOTE_SENTINEL");
+        expect(readFileSync(join(outDir, "settings.ini"), "utf8")).toBe("REMOTE_SENTINEL");
         expect(out).toMatchObject({ ok: true, downloaded: 2, failures: [] });
         expect(exitCode).toBe(0);
     });

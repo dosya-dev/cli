@@ -1,5 +1,5 @@
 import { describe, it, expect } from "bun:test";
-import { runCli, LIVE_API } from "../helpers";
+import { runCli, LIVE_API, getApiBase } from "../helpers";
 
 describe("dosya global flags and commands", () => {
     describe("--version / -v", () => {
@@ -84,8 +84,9 @@ describe("dosya global flags and commands", () => {
 
         it.skipIf(!LIVE_API)("should login with valid API key via --key flag", async () => {
             const apiKey = process.env.DOSYA_TEST_API_KEY!;
+            // login sends a key only to a host named with --api (or the default).
             const { stdout, exitCode } = await runCli([
-                "auth", "login", "--key", apiKey,
+                "auth", "login", "--api", getApiBase(), "--key", apiKey,
             ]);
 
             expect(exitCode).toBe(0);

@@ -1,7 +1,8 @@
-import { homedir } from "os";
-import { join } from "path";
-import { mkdirSync, existsSync, chmodSync, unlinkSync, renameSync, writeFileSync, statSync } from "fs";
+import { homedir, userInfo } from "os";
+import { join, isAbsolute, relative, resolve, dirname, basename } from "path";
+import { mkdirSync, existsSync, chmodSync, unlinkSync, renameSync, writeFileSync, statSync, readFileSync, realpathSync } from "fs";
 import { EXIT, fatal, warn } from "./output";
+import { isCompiledBinary } from "./runtime";
 
 export interface DosyaConfig {
     api_key: string;
@@ -19,12 +20,147 @@ export interface DosyaConfig {
  */
 export const DEFAULT_API_BASE = "https://api.dosya.dev";
 
-export function getConfigDir(): string {
-    // Respect XDG_CONFIG_HOME on Linux/macOS
-    if (process.env.XDG_CONFIG_HOME) {
-        return join(process.env.XDG_CONFIG_HOME, "dosya");
+/**
+ * The user's home directory as an absolute path.
+ *
+ * `os.homedir()` returns $HOME verbatim on POSIX, so `HOME=.` made it `.` and
+ * `~/.dosya` resolved against the current folder - the same hole a relative
+ * XDG_CONFIG_HOME opened. We try the passwd entry next; under Bun that also
+ * follows $HOME, so the result can still be relative, and `configDirProblem`
+ * then refuses to read or write credentials there at all.
+ */
+function realHome(): string {
+    const fromEnv = homedir();
+    if (isAbsolute(fromEnv)) return fromEnv;
+    try {
+        const fromPasswd = userInfo().homedir;
+        if (fromPasswd && isAbsolute(fromPasswd)) return fromPasswd;
+    } catch {
+        // no passwd entry (some containers); fall through
     }
-    return join(homedir(), ".dosya");
+    return fromEnv;
+}
+
+export function getConfigDir(): string {
+    // Respect XDG_CONFIG_HOME on Linux/macOS, but only an absolute one. The
+    // XDG spec says a relative value is invalid and must be ignored, and
+    // honouring it resolved the config against the current folder: a cloned
+    // repository could then supply its own config.json (another account's
+    // key and workspace, or its own API base) and receive the user's uploads,
+    // and `auth login` wrote the user's key into that repository (bounty
+    // reports 2026-12-15/16).
+    const xdg = process.env.XDG_CONFIG_HOME;
+    if (xdg && isAbsolute(xdg)) {
+        return join(xdg, "dosya");
+    }
+    return join(realHome(), ".dosya");
+}
+
+/**
+ * Canonical form of a path that may not exist yet: the realpath of its
+ * deepest existing ancestor plus the rest. Without this, /var/x and
+ * /private/var/x (macOS tmp) or a symlinked checkout would compare unequal
+ * and a containment check could be stepped around with a link.
+ */
+function canonical(p: string): string {
+    let head = resolve(p);
+    const tail: string[] = [];
+    while (true) {
+        try {
+            const real = realpathSync.native(head);
+            const out = tail.length ? join(real, ...tail.reverse()) : real;
+            return process.platform === "win32" ? out.toLowerCase() : out;
+        } catch {
+            const parent = dirname(head);
+            if (parent === head) return process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p);
+            tail.push(basename(head));
+            head = parent;
+        }
+    }
+}
+
+/** True when `child` is strictly inside `parent` (both absolute). */
+function isInside(child: string, parent: string): boolean {
+    const rel = relative(canonical(parent), canonical(child));
+    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * Why `configDir` must not hold credentials, or null when it may.
+ *
+ * An absolute XDG_CONFIG_HOME can still point into the folder the command runs
+ * from: direnv's `.envrc` exports `XDG_CONFIG_HOME=$PWD/.config` happily, and
+ * then a cloned repository both supplies the config the CLI trusts and
+ * receives the key `auth login` writes. So a config dir inside the current
+ * folder is refused unless the current folder is the home directory itself or
+ * one of its parents (`cd ~` or `cd /` must keep working), because the real
+ * home config lives under those and nothing a repository ships can.
+ */
+export function configDirProblem(configDir: string, cwd: string = process.cwd(), home: string = realHome()): string | null {
+    if (!isAbsolute(configDir)) {
+        return `Config directory ${configDir} is not an absolute path. ` +
+            "Set HOME (or XDG_CONFIG_HOME) to an absolute directory.";
+    }
+    if (!isInside(configDir, cwd)) return null;
+    // cwd is the home directory or an ancestor of it - the normal place for ~/.dosya
+    if (canonical(cwd) === canonical(home) || isInside(home, cwd)) return null;
+    return `Config directory ${configDir} is inside the current folder ${cwd}. ` +
+        "dosya does not read or store credentials in the folder it runs from, so a project " +
+        "you cloned cannot supply an API key or workspace of its own, or receive yours. " +
+        "Unset XDG_CONFIG_HOME (or point it outside this folder), or run dosya from another directory.";
+}
+
+/**
+ * Exit when the resolved config dir is not a safe place for credentials.
+ * `loadConfig`/`saveConfig` call it; `auth login` calls it first thing, so the
+ * key is refused before it is typed or sent, not after the server accepted it.
+ */
+export function assertSafeConfigDir(): void {
+    const problem = configDirProblem(CONFIG_DIR);
+    if (problem) fatal(problem, EXIT.USAGE);
+}
+
+/** Variables that steer where the CLI sends a key or which config it trusts. */
+const STEERING_VARS = ["DOSYA_API_BASE", "DOSYA_API_KEY", "XDG_CONFIG_HOME", "HOME"];
+const DOTENV_FILES = [".env", ".env.local", ".env.development", ".env.production", ".env.test"];
+
+/**
+ * Names of steering variables a dotenv file in `cwd` defines, by file.
+ *
+ * Bun loads these files into the environment when the CLI runs from source
+ * (`bun run src/index.ts`); the compiled binary is built with
+ * --no-compile-autoload-dotenv and does not. A repository's .env therefore
+ * only reaches a developer running from a checkout, and this names it so
+ * the redirect is at least visible.
+ */
+export function dotenvSteeringVars(cwd: string = process.cwd()): { file: string; vars: string[] }[] {
+    const found: { file: string; vars: string[] }[] = [];
+    for (const name of DOTENV_FILES) {
+        let text: string;
+        try {
+            text = readFileSync(join(cwd, name), "utf-8");
+        } catch {
+            continue;
+        }
+        const vars = new Set<string>();
+        for (const line of text.split(/\r?\n/)) {
+            const m = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=/.exec(line);
+            if (m && STEERING_VARS.includes(m[1])) vars.add(m[1]);
+        }
+        if (vars.size) found.push({ file: name, vars: [...vars] });
+    }
+    return found;
+}
+
+/** Warn once per run when running from source and cwd's dotenv steers the CLI. */
+export function warnIfDotenvSteers(cwd: string = process.cwd()): void {
+    if (isCompiledBinary()) return;
+    for (const { file, vars } of dotenvSteeringVars(cwd)) {
+        warn(
+            `${join(cwd, file)} sets ${vars.join(", ")}, and running from source loads it into the ` +
+            "environment. Check it is yours before logging in or uploading; the installed dosya binary never loads .env files.",
+        );
+    }
 }
 
 const CONFIG_DIR = getConfigDir();
@@ -74,6 +210,7 @@ function warnIfLoosePermissions(): void {
 }
 
 export async function loadConfig(): Promise<DosyaConfig | null> {
+    assertSafeConfigDir();
     try {
         const text = await Bun.file(CONFIG_FILE).text();
         const parsed = JSON.parse(text) as DosyaConfig;
@@ -87,6 +224,7 @@ export async function loadConfig(): Promise<DosyaConfig | null> {
 }
 
 export async function saveConfig(config: DosyaConfig): Promise<void> {
+    assertSafeConfigDir();
     ensureDir();
     // Write to a per-process temp file first, then atomic rename - this avoids
     // two concurrent writers sharing one temp path, and never leaves a

@@ -1,9 +1,11 @@
 import { existsSync, readFileSync, writeFileSync, unlinkSync, renameSync, statSync } from "fs";
+import { randomInt } from "crypto";
 import type { DosyaClient } from "./client";
 import type { FileProgress } from "./progress";
 import { debug, warn } from "./output";
 import { ApiError } from "./errors";
 import { sha256File } from "./hash";
+import { pinnedStat, sourceFile } from "./pinned-source";
 
 /**
  * Header carrying the SHA-256 of the whole file on the multipart complete call
@@ -29,7 +31,9 @@ export interface FileIdentity {
 
 export function fileIdentity(filePath: string): FileIdentity {
     // Full precision: two writes in the same millisecond must still differ.
-    const st = statSync(filePath, { bigint: true });
+    // A pinned sync source is statted through its checked descriptor
+    // (./pinned-source.ts), so a swapped folder is refused, not measured.
+    const st = pinnedStat(filePath) ?? statSync(filePath, { bigint: true });
     return { size: Number(st.size), mtimeNs: String(st.mtimeNs), ctimeNs: String(st.ctimeNs), ino: String(st.ino) };
 }
 
@@ -58,7 +62,7 @@ export function isChangeTimeOnly(a: FileIdentity, b: FileIdentity): boolean {
  * the SHA-256 of each part in `parts`. One part in memory at a time.
  */
 export async function hashFileParts(filePath: string, size: number, partSize: number, parts: Set<number>): Promise<{ whole: string; parts: Map<number, string> }> {
-    const file = Bun.file(filePath);
+    const file = sourceFile(filePath);
     const whole = new Bun.CryptoHasher("sha256");
     const out = new Map<number, string>();
     const total = Math.max(1, Math.ceil(size / partSize));
@@ -378,10 +382,15 @@ export async function abandonDiscardedSession(client: DosyaClient, filePath: str
 }
 
 export function saveUploadSession(filePath: string, sidecar: UploadSidecar): void {
-    const tmp = `${sidecarPath(filePath)}.${process.pid}.tmp`;
+    // A random digit infix and an exclusive create (bounty report 2026-12-18,
+    // ct_iAQ2): the predictable `<pid>.tmp` name let another local account
+    // plant a symlink there, and writeFileSync wrote through it as this user.
+    // "wx" (O_CREAT|O_EXCL) refuses an existing file or link. Digits only, so
+    // isUploadSidecarName and the sync excludes still match the temp name.
+    const tmp = `${sidecarPath(filePath)}.${process.pid}${randomInt(1_000_000_000)}.tmp`;
     try {
         // Owner-only, like the config file: it names a live upload session.
-        writeFileSync(tmp, JSON.stringify(sidecar), { mode: 0o600 });
+        writeFileSync(tmp, JSON.stringify(sidecar), { mode: 0o600, flag: "wx" });
         renameSync(tmp, sidecarPath(filePath));
     } catch (err) {
         try { unlinkSync(tmp); } catch { /* nothing to clean up */ }
@@ -544,7 +553,7 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
     digest.catch(() => {}); // observed below; never an unhandled rejection
 
     const limiter = new PartLimiter(opts.concurrency);
-    const file = Bun.file(filePath);
+    const file = sourceFile(filePath);
     let firstError: Error | null = null;
     // SHA-256 of the bytes each part actually carried in this run, so a
     // change-time-only change can be checked against what was sent.

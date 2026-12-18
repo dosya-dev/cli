@@ -25,6 +25,11 @@ const NEWLY_REFUSED = [
     ".amazonq/mcp.json",
     "dosya.code-workspace", "project/App.Code-Workspace",
     ".terraformrc", "terraform.rc",
+    // Bounty reports 2026-12-15/16: sibling auto-load locations.
+    ".devcontainer.json", "project/.devcontainer.json", ".dir-locals.el", "src/.dir-locals-2.el",
+    ".jj/repo/config.toml", ".sl/config", "NuGet.Config", "rust-toolchain", "rust-toolchain.toml",
+    ".terraform.d/plugins/x", ".azure/config", ".oci/config",
+    ".env", "app/.env", ".env.local", ".env.production", ".env.development.local",
     ".github/workflows/ci.yml", "project/.github/workflows/release.yaml", ".github/actions/setup/action.yml",
     ".gitea/workflows/ci.yml", ".forgejo/workflows/ci.yml",
     ".gitlab-ci.yml", ".circleci/config.yml", ".circleci/x.sh", ".travis.yml", "bitbucket-pipelines.yml",
@@ -63,9 +68,45 @@ describe("2026-12-15 auto-run names", () => {
             ".github/ISSUE_TEMPLATE/bug.md", ".github/CODEOWNERS", ".github/dependabot.yml",
             "package.json", "docs/ansible.cfg.example", "terraform/main.tf", "nvm/readme.md",
             "code-workspace.md", "notes/gitlab-ci.yml.txt", ".tool-versions", ".nvmrc",
+            ".env.example", ".env.sample", ".env.template", "src/env.ts", "docs/.envy", "devcontainer.json.md",
         ]) {
             expect(sensitiveDownloadPathReason(p), p).toBeNull();
         }
         expect(sensitiveDownloadPathReason(".github", { directory: true })).toBeNull();
+    });
+});
+
+/**
+ * Bounty report 2026-12-16 (ct_8VtS): JVM build launchers and editors that
+ * read a per-workspace file on every run, plus every `.env.<suffix>`
+ * spelling (ct_2Psm asked for `.env`; dotenv-flow, dotenvx and Compose load
+ * .env.prod, .env.vault and .env.ci too).
+ */
+describe("2026-12-16 build-launcher and editor names", () => {
+    const refused = [
+        ".bazelrc", "project/.bazelrc", ".bsp/sbt.json", ".bsp/metals.json", ".helix/languages.toml",
+        ".helix/config.toml", ".sbtopts", ".sbtrc", ".jvmopts", ".mill-jvm-opts",
+        ".jj/repo/config.toml", ".dir-locals.el",
+        ".env.prod", ".env.vault", ".env.ci", ".env.development.local", "api/.env.dev",
+    ];
+    it("refuses them, in any case and through Windows aliases", () => {
+        for (const p of refused) {
+            expect(sensitiveDownloadPathReason(p), p).not.toBeNull();
+            expect(sensitiveDownloadPathReason(p.toUpperCase()), p.toUpperCase()).not.toBeNull();
+            expect(sensitiveDownloadPathReason(`${p}.`), `${p}.`).not.toBeNull();
+            expect(sensitiveDownloadPathReason(`x/${p}\u200B`), `${p}+ZWSP`).not.toBeNull();
+        }
+        for (const p of [".bsp", ".helix", "a/.bsp"]) {
+            expect(sensitiveDownloadPathReason(p, { directory: true }), p).not.toBeNull();
+        }
+    });
+    it("leaves lookalikes and templates alone", () => {
+        for (const p of [
+            "notes.txt", "README.md", "bazelrc.md", "docs/bazelrc", "bsp/notes.txt", "helix/readme.md",
+            "src/.env.example", ".env.sample", ".env.template", ".env.dist", "env.jvmopts", "jvmopts.txt",
+            "sbtopts", "WORKSPACE", "BUILD.bazel", "build.sbt",
+        ]) {
+            expect(sensitiveDownloadPathReason(p), p).toBeNull();
+        }
     });
 });

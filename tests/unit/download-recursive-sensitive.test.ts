@@ -163,7 +163,7 @@ describe("sensitiveDownloadPathReason", () => {
     it("leaves the original ordinary names alone", () => {
         for (const p of [
             "report.pdf",
-            ".env",
+            ".env.example",
             ".gitignore",
             "docs/.github-notes.md",
             "ssh/authorized_keys.txt",

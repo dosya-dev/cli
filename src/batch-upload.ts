@@ -4,6 +4,7 @@ import type { FileProgress, ProgressFactory } from "./progress";
 import { debug } from "./output";
 import { fileIdentity, FileChangedDuringUploadError, type FileIdentity } from "./multipart";
 import { changeSince, HASH_MISMATCH, hashMismatchError } from "./upload-guard";
+import { sourceFile } from "./pinned-source";
 
 /**
  * Many small files in one request, via `POST /api/upload/batch`.
@@ -223,7 +224,7 @@ function encodeMultipart(
             // it goes, so the digest is of exactly these bytes.
             const hasher = new Bun.CryptoHasher("sha256");
             let bytes = 0;
-            const reader = Bun.file(part.file.path).stream().getReader();
+            const reader = sourceFile(part.file.path).stream().getReader();
             try {
                 for (;;) {
                     const { done, value } = await reader.read();

@@ -1,7 +1,8 @@
-import { updateConfig, deleteConfig, loadConfig, resolveApiBase, getConfigPath, DEFAULT_API_BASE, storedKeyBaseProblem } from "../config";
+import { updateConfig, deleteConfig, loadConfig, resolveApiBase, getConfigPath, DEFAULT_API_BASE, storedKeyBaseProblem, assertSafeConfigDir } from "../config";
 import { insecureApiBaseReason } from "../api-base";
 import { createClient, AuthError } from "../client";
 import { fatal, fatalError, log, warn, EXIT } from "../output";
+import { confirm } from "../prompt";
 
 /**
  * Where a person actually gets an API key.
@@ -31,7 +32,9 @@ Usage:
 Flags:
   --key -         Read the API key from stdin (safe for scripts)
   --key <key>     API key as an argument - see the note below
-  --api <url>     API base URL, HTTPS only (default: ${DEFAULT_API_BASE})
+  --api <url>     API base URL, HTTPS only (default: ${DEFAULT_API_BASE}).
+                  Another host is named before the key prompt and confirmed
+                  with y/N; scripts (no TTY, --key) must pass --api for it.
   --revoke        On logout, also revoke the key server-side
 
 Environment:
@@ -110,12 +113,56 @@ async function readKeyFromStdin(): Promise<string> {
     return key;
 }
 
-export async function login(flags: Record<string, string>): Promise<void> {
-    let apiKey = flags.key;
+/** Where a login would send the key, or why it refuses to. */
+export type LoginBaseDecision =
+    | { ok: true; base: string; /** host differs from the default: name it, and on a TTY ask first */ nonDefault: boolean }
+    | { ok: false; message: string };
 
-    if (apiKey === "-") {
-        apiKey = await readKeyFromStdin();
-    } else if (apiKey) {
+/**
+ * Where the key goes is chosen on this command line or by the person at the
+ * terminal, never by the environment alone. DOSYA_API_BASE can come from a
+ * .env that a tool like direnv or a dotenv-aware shell loaded out of a cloned
+ * repository, and login used to send the key to that host without naming it
+ * (bounty reports 2026-12-15/16, ct_rO07 and ct_5U6Y). So:
+ *
+ *   - `--api <url>` names the host explicitly and is always accepted;
+ *   - DOSYA_API_BASE alone is accepted only when someone is at the terminal
+ *     to see the host and answer y/N (`interactive`), and refused in scripts;
+ *   - any non-default host is printed before the key is typed or sent.
+ */
+export function loginBaseDecision(apiFlag: string | undefined, envBase: string | undefined, interactive: boolean): LoginBaseDecision {
+    const base = apiFlag || envBase || DEFAULT_API_BASE;
+    const nonDefault = sameOrigin(base, DEFAULT_API_BASE) !== true;
+    if (!apiFlag && envBase && nonDefault && !interactive) {
+        return {
+            ok: false,
+            message:
+                `DOSYA_API_BASE is ${envBase}, and login does not send your key to a host ` +
+                `the environment chose. To log in there, name it: dosya auth login --api ${envBase}. ` +
+                `Otherwise unset DOSYA_API_BASE.`,
+        };
+    }
+    return { ok: true, base, nonDefault };
+}
+
+function requireKeyShape(apiKey: string | undefined): asserts apiKey is string {
+    if (!apiKey || !apiKey.startsWith("dos_")) {
+        fatal(`Invalid API key. Keys start with 'dos_'. Get yours at ${API_KEYS_URL}`, EXIT.USAGE);
+    }
+}
+
+export async function login(flags: Record<string, string>): Promise<void> {
+    // Before anything is typed or sent: if the key would be saved inside the
+    // folder we run from (a cloned repository's XDG_CONFIG_HOME), stop here.
+    assertSafeConfigDir();
+
+    // Interactive means we are about to prompt for the key: a person is at
+    // the terminal and can read the host and answer. With --key (a literal or
+    // stdin) the run is scripted, and only --api may choose another host.
+    const interactive = !flags.key && Boolean(process.stdin.isTTY);
+
+    let apiKey = flags.key;
+    if (apiKey && apiKey !== "-") {
         // Said even on success: by the time we get here the key is already in
         // the history file, so the useful moment to mention it is now, while
         // the user still has the chance to rotate it and switch forms.
@@ -123,7 +170,32 @@ export async function login(flags: Record<string, string>): Promise<void> {
             "a key passed as an argument is saved in your shell history and visible " +
             "in the process list. Prefer DOSYA_API_KEY, or pipe it in with --key -.",
         );
-    } else {
+        // Obvious garbage is reported before anything else, nothing is sent.
+        requireKeyShape(apiKey);
+    }
+
+    // Decide and show the destination BEFORE asking for the key, so the key
+    // is never typed for a host the user has not seen.
+    const decision = loginBaseDecision(flags.api, process.env.DOSYA_API_BASE, interactive);
+    if (!decision.ok) fatal(decision.message, EXIT.USAGE);
+    const apiBase = decision.base;
+    const baseProblem = insecureApiBaseReason(apiBase);
+    if (baseProblem) fatal(baseProblem, EXIT.USAGE);
+    if (decision.nonDefault) {
+        const origin = new URL(apiBase).origin;
+        const chosenBy = flags.api ? "--api" : "DOSYA_API_BASE in your environment";
+        if (interactive) {
+            log(`API host: ${origin} (set by ${chosenBy}), not the default ${DEFAULT_API_BASE}.`);
+            const ok = await confirm(`Send your API key to ${origin}?`);
+            if (!ok) { log("Cancelled. Nothing was sent or saved."); return; }
+        } else {
+            warn(`sending your API key to ${origin}, not ${DEFAULT_API_BASE}.`);
+        }
+    }
+
+    if (apiKey === "-") {
+        apiKey = await readKeyFromStdin();
+    } else if (!apiKey) {
         if (!process.stdin.isTTY) {
             fatal(
                 "Cannot prompt for API key in non-interactive mode. Set DOSYA_API_KEY, " +
@@ -133,19 +205,16 @@ export async function login(flags: Record<string, string>): Promise<void> {
         }
         apiKey = await promptHidden("Enter API key: ");
     }
+    requireKeyShape(apiKey);
 
-    if (!apiKey || !apiKey.startsWith("dos_")) {
-        fatal(`Invalid API key. Keys start with 'dos_'. Get yours at ${API_KEYS_URL}`, EXIT.USAGE);
-    }
-
-    const apiBase = flags.api || process.env.DOSYA_API_BASE || DEFAULT_API_BASE;
-    const baseProblem = insecureApiBaseReason(apiBase);
-    if (baseProblem) fatal(baseProblem, EXIT.USAGE);
     const client = createClient(apiBase, apiKey);
 
     try {
         const data = await client.get<{ ok: boolean; user: { id: string; email: string; name: string } }>("/api/me");
-        // Merge rather than overwrite, so an existing default_workspace survives
+        // Saved together with the base it was validated against: requireAuth
+        // (storedKeyBaseProblem) only ever sends this key back to api_base,
+        // whatever DOSYA_API_BASE says later. Merge rather than overwrite, so
+        // an existing default_workspace survives.
         await updateConfig({ api_key: apiKey, api_base: apiBase });
         log(`Authenticated as ${data.user.name} (${data.user.email})`);
     } catch (err) {
@@ -216,4 +285,13 @@ export async function logout(flags: Record<string, string> = {}): Promise<void> 
 
     deleteConfig();
     log("API key revoked. Logged out.");
+}
+
+/** Whether two API bases share an origin; null when either does not parse. */
+function sameOrigin(a: string, b: string): boolean | null {
+    try {
+        return new URL(a).origin === new URL(b).origin;
+    } catch {
+        return null;
+    }
 }

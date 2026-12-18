@@ -2,6 +2,7 @@ import { setOutputFlags, EXIT, exitCodeFor, printFailure, jsonErrorBody } from "
 import { parseArgs } from "./parse-args";
 import { setRequestTimeout, runCleanup } from "./runtime";
 import { MaintenanceError } from "./errors";
+import { warnIfDotenvSteers } from "./config";
 import pkg from "../package.json";
 
 const VERSION = pkg.version;
@@ -61,7 +62,8 @@ Environment variables:
   DOSYA_API_KEY        API key (same as --key)
   DOSYA_API_BASE       API base URL (default: https://api.dosya.dev). A key saved
                        by 'dosya auth login' is only sent to the host it was
-                       saved for; for another host, pair this with DOSYA_API_KEY
+                       saved for; for another host, pair this with DOSYA_API_KEY.
+                       To log in to another host, name it: auth login --api <url>
   NO_COLOR             Disable colors and unicode (same as --no-color)
 
 Exit codes:
@@ -98,6 +100,9 @@ async function main(): Promise<void> {
         json: flags.json !== undefined,
     });
     setRequestTimeout(flags.timeout);
+    // Running from source, Bun has already loaded cwd's .env into the
+    // environment; say so when it names a variable that steers credentials.
+    warnIfDotenvSteers();
 
     if (flags.version !== undefined) {
         console.log(`dosya ${VERSION}`);

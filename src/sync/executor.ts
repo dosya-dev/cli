@@ -1,5 +1,5 @@
 import { join, dirname, basename } from "path";
-import { mkdirSync, renameSync, rmSync, existsSync, lstatSync } from "fs";
+import { mkdirSync, renameSync, rmSync, existsSync, lstatSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
 import { stat } from "fs/promises";
 import { loadConfig } from "../config";
 import { debug } from "../output";
@@ -12,6 +12,7 @@ import { DELTA_MAX_BYTES } from "./chunker";
 import { Semaphore } from "../semaphore";
 import { StallTimer } from "../stall";
 import { sha256File } from "./hash";
+import { pinSource, refuseSource, unpinSource } from "../pinned-source";
 import type { RemoteFile, SyncAction, SyncPair, SyncProgressFn } from "./types";
 import type { FolderNode } from "../resolver";
 
@@ -260,7 +261,67 @@ export async function verifyDownload(tmpPath: string, expect: { size?: number; c
     }
 }
 
+/**
+ * Pin every upload source before the first network call (bounty report
+ * 2026-12-18, ct_nlNn; see ../pinned-source.ts). Each path is resolved
+ * inside the root with no symlinked component, and the file's device and
+ * inode are recorded; every later read must open that same file. A source
+ * that fails here is refused for this run, so its upload fails with the
+ * reason instead of reading whatever the path points at later.
+ */
+export function pinUploadSources(root: string, actions: SyncAction[]): string[] {
+    const pinned: string[] = [];
+    for (const a of actions) {
+        if (a.kind !== "upload-new" && a.kind !== "upload-update") continue;
+        const full = join(root, a.localPath);
+        pinned.push(full);
+        try {
+            // Open first, then walk the path, then require both to be the
+            // same file: a folder swapped and swapped back between the walk
+            // and the identity read cannot pin a file from outside the root.
+            const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+            let opened;
+            try { opened = fstatSync(fd, { bigint: true }); } finally { closeSync(fd); }
+            if (!opened.isFile()) {
+                refuseSource(full, "it is not a regular file");
+                continue;
+            }
+            const real = resolveRealWithinRoot(root, a.localPath);
+            if (!real) {
+                refuseSource(full, "a folder in its path is a symbolic link or leads outside the sync folder");
+                continue;
+            }
+            const walked = lstatSync(real, { bigint: true });
+            if (!walked.isFile() || walked.dev !== opened.dev || walked.ino !== opened.ino) {
+                refuseSource(full, "it changed while it was being checked");
+                continue;
+            }
+            pinSource(full, { dev: opened.dev, ino: opened.ino });
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            refuseSource(full, code === "ELOOP" ? "it is a symbolic link" : (err as Error).message);
+        }
+    }
+    return pinned;
+}
+
 export async function applyActions(
+    remote: SyncRemote,
+    pair: SyncPair,
+    actions: SyncAction[],
+    folders: FolderNode[],
+    onProgress?: SyncProgressFn,
+    remoteFiles?: Map<string, RemoteFile>,
+): Promise<ApplyResult> {
+    const pinned = pinUploadSources(pair.local, actions);
+    try {
+        return await applyActionsPinned(remote, pair, actions, folders, onProgress, remoteFiles);
+    } finally {
+        for (const p of pinned) unpinSource(p);
+    }
+}
+
+async function applyActionsPinned(
     remote: SyncRemote,
     pair: SyncPair,
     actions: SyncAction[],

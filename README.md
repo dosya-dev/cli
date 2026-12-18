@@ -44,12 +44,21 @@ anyone who can list processes on the machine. Prefer `DOSYA_API_KEY` or `--key -
 for anything scripted.
 
 Credentials are stored in `~/.dosya/config.json` (mode `0600`), or under
-`$XDG_CONFIG_HOME/dosya/` when that variable is set. The file holds the key in
-plain text - the same design `gh`, `aws` and `npm` use - so the CLI warns if its
-permissions ever loosen to let other users on the machine read it.
+`$XDG_CONFIG_HOME/dosya/` when that variable is set to an absolute path (a
+relative value is ignored, as the XDG spec says). A config directory inside the
+folder you run `dosya` from is refused, so a project you cloned cannot ship a
+config of its own or receive your key. The file holds the key in plain text -
+the same design `gh`, `aws` and `npm` use - so the CLI warns if its permissions
+ever loosen to let other users on the machine read it.
 
 The API base URL defaults to `https://api.dosya.dev` and can be overridden with
-`DOSYA_API_BASE` or `dosya config set api_base <url>`.
+`DOSYA_API_BASE` or `dosya config set api_base <url>`. `dosya auth login` names
+any host other than the default before asking for the key and asks you to
+confirm it; in a script (no terminal, or `--key`) another host has to be named
+with `--api <url>`, and a host set by `DOSYA_API_BASE` alone is refused, since
+that variable can come from a `.env` file in a folder you did not write. The key
+is saved together with the host it was checked against and is only ever sent
+back there.
 
 ## Commands
 

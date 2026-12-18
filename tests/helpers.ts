@@ -158,6 +158,8 @@ export interface RunCliOptions {
      * outrank the config file the test just wrote.
      */
     unsetEnv?: string[];
+    /** Working directory for the child; defaults to apps/cli. */
+    cwd?: string;
 }
 
 export async function runCli(
@@ -183,8 +185,8 @@ export async function runCli(
     const childEnv = { ...baseEnv, ...env };
     for (const name of opts.unsetEnv ?? []) delete childEnv[name];
 
-    const proc = Bun.spawn([process.execPath, "run", "src/index.ts", ...args], {
-        cwd: import.meta.dir + "/..",
+    const proc = Bun.spawn([process.execPath, "run", import.meta.dir + "/../src/index.ts", ...args], {
+        cwd: opts.cwd ?? import.meta.dir + "/..",
         env: childEnv,
         stdin: opts.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin),
         stdout: "pipe",

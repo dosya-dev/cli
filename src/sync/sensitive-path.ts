@@ -35,9 +35,19 @@ const SENSITIVE_DIRS = new Set([
     ".git",
     // Mercurial: .hg/hgrc can declare hooks that run on the next hg command.
     ".hg",
+    // Jujutsu and Sapling repository config (.jj/repo/config.toml,
+    // .sl/config): editor, diff and merge commands run on normal use.
+    ".jj",
+    ".sl",
+    // Build Server Protocol: .bsp/*.json names the argv Metals and IntelliJ
+    // spawn when the folder is opened (bounty report 2026-12-16).
+    ".bsp",
     ".ssh",
     ".gnupg",
     ".aws",
+    // Azure and Oracle Cloud CLI homes: credentials and config.
+    ".azure",
+    ".oci",
     ".kube",
     ".docker",
     // dosya's own config dir: the API key, and the sync pairs the next
@@ -59,6 +69,8 @@ const SENSITIVE_DIRS = new Set([
     ".zed",
     ".cursor",
     ".claude",
+    // Helix: .helix/languages.toml names the language server command.
+    ".helix",
     ".devcontainer",
     ".codex",
     ".gemini",
@@ -118,6 +130,8 @@ const SENSITIVE_DIRS = new Set([
     ".nodenv",
     ".volta",
     ".rustup",
+    // Terraform's plugin directory: provider binaries the next init uses.
+    ".terraform.d",
     ".bun",
     ".deno",
     ".cargo",
@@ -127,6 +141,15 @@ const SENSITIVE_DIRS = new Set([
     ".bundle",
     ".pip",
     ".yarn",
+    // Bounty reports 2026-12-18: home folders whose contents a tool loads on
+    // its own (sbt global plugins, Mix config, Chef knife.rb, Subversion
+    // config with its tunnel commands, Bazaar plugins, Windsurf's MCP config).
+    ".sbt",
+    ".mix",
+    ".chef",
+    ".subversion",
+    ".bazaar",
+    ".codeium",
 ]);
 
 /** A file with one of these names is sensitive wherever it lands. */
@@ -210,6 +233,15 @@ const SENSITIVE_FILES = new Set([
     "bunfig.toml",
     ".pypirc",
     ".pydistutils.cfg",
+    // JVM build launchers read these from the working directory on every
+    // run: Bazel's workspace .bazelrc (startup --host_jvm_args=-javaagent:),
+    // sbt's .sbtopts / .jvmopts and .sbtrc commands, mill's .mill-jvm-opts
+    // (bounty report 2026-12-16).
+    ".bazelrc",
+    ".sbtopts",
+    ".sbtrc",
+    ".jvmopts",
+    ".mill-jvm-opts",
     ".netrc",
     "_netrc",
     ".curlrc",
@@ -221,6 +253,20 @@ const SENSITIVE_FILES = new Set([
     // binaries the next `terraform init` or `plan` runs.
     ".terraformrc",
     "terraform.rc",
+    // Emacs applies directory-local variables (and eval forms, after a
+    // prompt) to every file visited below them.
+    ".dir-locals.el",
+    ".dir-locals-2.el",
+    // The second devcontainer location: initializeCommand runs on the host
+    // when the folder is reopened in a container.
+    ".devcontainer.json",
+    // NuGet config: package sources and credential providers the next
+    // restore trusts and runs.
+    "nuget.config",
+    // rustup reads the toolchain from here on every cargo or rustc call; a
+    // path toolchain names the binaries that run.
+    "rust-toolchain",
+    "rust-toolchain.toml",
     // Ansible reads ansible.cfg from the working directory: it sets plugin,
     // callback and vault-password script paths that run on the next play.
     "ansible.cfg",
@@ -244,6 +290,23 @@ const SENSITIVE_FILES = new Set([
     ".forward",
     // PowerShell profile (see also SENSITIVE_FILE_PATTERNS).
     "profile.ps1",
+    // Bounty reports 2026-12-18: files a tool runs when it starts or collects.
+    // pytest imports conftest.py at collection, before any test and with no
+    // prompt; PHPUnit runs its config's bootstrap; mise runs hooks and tasks
+    // from its config (consistent with .envrc); Python imports
+    // sitecustomize/usercustomize from the path at start-up.
+    "conftest.py",
+    "phpunit.xml",
+    "phpunit.xml.dist",
+    "mise.toml",
+    ".mise.toml",
+    "mise.local.toml",
+    ".mise.local.toml",
+    "sitecustomize.py",
+    "usercustomize.py",
+    ".mongoshrc.js",
+    ".mongorc.js",
+    ".sbclrc",
 ]);
 
 /** File-name shapes that are sensitive wherever they land. */
@@ -253,6 +316,13 @@ const SENSITIVE_FILE_PATTERNS: ReadonlyArray<RegExp> = [
     // VS Code workspace files carry tasks, launch configs and settings that
     // run when the workspace is opened.
     /\.code-workspace$/,
+    // Environment files that Bun, Vite, Next.js, Docker Compose and dotenv
+    // load on their own from the working directory: they can point a tool at
+    // another server or change what it runs. Every `.env.<suffix>` counts
+    // (.env.prod, .env.vault, .env.ci are all loaded by something); only the
+    // template spellings (.env.example, .env.sample, .env.template,
+    // .env.dist) are ordinary files.
+    /^\.env(?!\.(example|sample|template|dist)$)(\..+)?$/,
 ];
 
 /**

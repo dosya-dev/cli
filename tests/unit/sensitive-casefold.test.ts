@@ -46,7 +46,7 @@ describe("case folding", () => {
     });
 
     it("leaves ordinary names that merely contain these letters alone", () => {
-        for (const p of ["straße/notes.txt", "ﬁle.txt", "Groß/.env", "ſome/readme.md"]) {
+        for (const p of ["straße/notes.txt", "ﬁle.txt", "Groß/.env.example", "ſome/readme.md"]) {
             expect(sensitiveDownloadPathReason(p), p).toBeNull();
         }
     });

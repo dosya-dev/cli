@@ -370,16 +370,16 @@ describe("the sensitive-write gate", () => {
 });
 
 describe("unrelated dotfiles still sync both ways", () => {
-    it("pulls .hidden, .env and .gitignore as before", async () => {
+    it("pulls .hidden, .env.example and .gitignore as before", async () => {
         api.addRemoteFile(".hidden", "h");
-        api.addRemoteFile(".env", "A=1");
+        api.addRemoteFile(".env.example", "A=1");
         api.addRemoteFile("pkg/.gitignore", "node_modules");
 
         const res = await runCycle(client, pairFor("two-way"), false);
 
         expect(res.failures).toEqual([]);
         expect(res.skippedSensitive).toEqual([]);
-        expect(readFileSync(local(".env"), "utf8")).toBe("A=1");
+        expect(readFileSync(local(".env.example"), "utf8")).toBe("A=1");
         expect(readFileSync(local("pkg/.gitignore"), "utf8")).toBe("node_modules");
     });
 });

@@ -5,7 +5,7 @@ import { pairExcludes, foldForMatch, probeCaseInsensitive, CASE_INSENSITIVE_FS }
 import { sha256File } from "./hash";
 import { loadState, saveState } from "./state";
 import { join } from "path";
-import { scanLocal, makeUnseenCheck, type ScanResult, type SkippedPath } from "./scan";
+import { scanLocal, makeUnseenCheck, deeperThanScan, MAX_DEPTH, type ScanResult, type SkippedPath } from "./scan";
 import { SyncRemote, buildRemotePaths } from "./remote";
 import { reconcilePlan, type HoldReason, type ReconcilePlan, type ReconcileNotice } from "./reconcile";
 import { applyActions, type SyncFailure, type SyncResults } from "./executor";
@@ -234,7 +234,13 @@ export interface CycleResult {
      * pending (their state records are kept) - the caller should say so, not
      * report the run as a clean no-op.
      */
-    heldBack: { count: number; reason: HoldReason | null; actions: ReconcilePlan["heldBack"] };
+    heldBack: {
+        count: number;
+        reason: HoldReason | null;
+        actions: ReconcilePlan["heldBack"];
+        /** With reason "local-unscanned": how many local paths the scan left out (see skippedLocal). */
+        unscanned?: number;
+    };
     /**
      * Writes from the server left out because the local path is sensitive and
      * the refusal was already reported (or, in a dry run, would be refused).
@@ -289,6 +295,12 @@ export function describeHeldBack(held: CycleResult["heldBack"]): string | null {
         case "local-incomplete":
             return `held back ${n}: a local folder could not be read, so missing files may not really be gone. `
                 + `They stay pending until the whole folder can be read.`;
+        case "local-unscanned": {
+            const k = held.unscanned ?? 0;
+            const paths = k > 0 ? `${k} local path${k === 1 ? " is" : "s are"}` : "some local paths are";
+            return `held back ${n}: ${paths} outside the scan's reach (a folder nested more than ${MAX_DEPTH} levels deep, or a file over 100 GB), `
+                + `so missing files may not really be gone. Nothing was deleted; the deletions stay pending until those paths are moved within reach.`;
+        }
         case "remote-incomplete":
             return `held back ${n}: the server listing was incomplete. They stay pending until the next complete listing.`;
         default:
@@ -489,19 +501,47 @@ export async function runCycle(
     // on both sides and in the state: never downloaded, uploaded or deleted.
     const caseInsensitive = CASE_INSENSITIVE_FS || probeCaseInsensitive(pair.local);
     const clash = findNameCollisions(remoteById, caseInsensitive, isExcluded);
+    // Server files nested deeper than the local scan goes are left out the
+    // same way (see deeperThanScan). Downloaded, such a file lands where no
+    // scan can see it: the record then reads as "gone locally" on every run
+    // (held only by the unseen-path check), and a new server version is never
+    // fetched. The two sides must agree on what is syncable, so nothing is
+    // planned for it in either direction, and a tracked record whose server
+    // copy moved that deep keeps its local copy exactly where it is.
+    const tooDeep = new Set<string>();
+    const tooDeepLocalPaths = new Set<string>();
+    for (const r of remoteById.values()) {
+        if (!deeperThanScan(r.relPath) || isExcluded(r.relPath)) continue;
+        tooDeep.add(r.id);
+        const rec = state.files[r.id];
+        if (rec) tooDeepLocalPaths.add(rec.localPath);
+    }
     const collisionFailures: SyncFailure[] = [];
     let planRemote = remoteById;
     let planLocal = scan.entries;
     let planState = state;
-    if (clash.ids.size > 0) {
+    if (clash.ids.size > 0 || tooDeep.size > 0) {
         const fold = (p: string) => foldForMatch(p, true);
-        planRemote = new Map([...remoteById].filter(([id]) => !clash.ids.has(id)));
-        planLocal = new Map([...scan.entries].filter(([rel]) => !inCollision(fold(rel), clash.foldedPaths)));
+        const clashes = (rel: string) => clash.ids.size > 0 && inCollision(fold(rel), clash.foldedPaths);
+        planRemote = new Map([...remoteById].filter(([id]) => !clash.ids.has(id) && !tooDeep.has(id)));
+        planLocal = new Map([...scan.entries].filter(([rel]) => !clashes(rel) && !tooDeepLocalPaths.has(rel)));
         planState = {
             ...state,
             files: Object.fromEntries(Object.entries(state.files).filter(([id, rec]) =>
-                !clash.ids.has(id) && !inCollision(fold(rec.localPath), clash.foldedPaths))),
+                !clash.ids.has(id) && !tooDeep.has(id) && !clashes(rec.localPath))),
         };
+        for (const id of tooDeep) {
+            const r = remoteById.get(id)!;
+            collisionFailures.push({
+                action: `too-deep ${r.relPath}`,
+                path: r.relPath,
+                pending: true,
+                error: `not synced: ${r.relPath} on dosya is nested more than ${MAX_DEPTH} folders deep, further than sync looks on this computer. `
+                    + `It is not downloaded, any local copy is left where it is, and nothing is deleted on either side. `
+                    + `Move it to a shallower folder on dosya to sync it.`,
+            });
+        }
+        if (tooDeep.size > 0) debug(`sync: ${tooDeep.size} remote file(s) left out: nested deeper than the scan goes`);
         for (const id of clash.ids) {
             const r = remoteById.get(id)!;
             const f = fold(r.relPath);
@@ -538,9 +578,18 @@ export async function runCycle(
     const planned = plan.actions;
     const noticeFailures = plan.notices.map(noticeFailure);
     const skippedLocal = scan.skipped.filter(s => s.reason === "too-deep" || s.reason === "too-large");
-    const heldBack = { count: plan.heldBack.length, reason: plan.holdReason, actions: plan.heldBack };
+    // The planner holds deletions for any incomplete scan. Say why: a folder
+    // that could not be read, or paths the scan left out on purpose because
+    // they are beyond its reach (too deep, too large) - a different fix.
+    const holdReason: HoldReason | null = plan.holdReason === "local-incomplete" && scan.unreadable.length === 0 && skippedLocal.length > 0
+        ? "local-unscanned"
+        : plan.holdReason;
+    const heldBack: CycleResult["heldBack"] = {
+        count: plan.heldBack.length, reason: holdReason, actions: plan.heldBack,
+        ...(holdReason === "local-unscanned" ? { unscanned: skippedLocal.length } : {}),
+    };
     if (plan.heldBack.length > 0) {
-        debug(`sync: held back ${plan.heldBack.length} deletion(s) (${plan.holdReason})`);
+        debug(`sync: held back ${plan.heldBack.length} deletion(s) (${holdReason})`);
     }
     const diverged = plan.diverged;
     // Records to keep exactly as they were: the clashing names (left alone

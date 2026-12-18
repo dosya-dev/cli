@@ -188,8 +188,14 @@ export function reconcile(input: ReconcileInput): SyncAction[] {
     return reconcilePlan(input).actions;
 }
 
-/** Why the safety valve held deletions back (see ReconcilePlan.heldBack). */
-export type HoldReason = "local-incomplete" | "remote-incomplete" | "mass-delete";
+/**
+ * Why the safety valve held deletions back (see ReconcilePlan.heldBack).
+ * The planner only knows "local-incomplete"; the engine, which knows WHY the
+ * scan was incomplete, reports "local-unscanned" instead when no folder
+ * failed to read and the scan only left out paths beyond its reach (folders
+ * nested too deep, files over the size limit).
+ */
+export type HoldReason = "local-incomplete" | "local-unscanned" | "remote-incomplete" | "mass-delete";
 
 export interface ReconcilePlan {
     actions: SyncAction[];

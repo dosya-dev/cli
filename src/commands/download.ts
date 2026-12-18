@@ -1,5 +1,5 @@
 import { join, dirname } from "path";
-import { existsSync, statSync, lstatSync, constants as fsConstants, mkdirSync, openSync, writeSync, closeSync, ftruncateSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "fs";
+import { existsSync, statSync, lstatSync, constants as fsConstants, mkdirSync, openSync, writeSync, closeSync, ftruncateSync, readFileSync, unlinkSync, renameSync } from "fs";
 import { StallTimer } from "../stall";
 import { formatBytes } from "@dosya-dev/shared";
 import { createClient, DosyaClient } from "../client";
@@ -177,7 +177,9 @@ function isPlainFile(p: string): boolean {
 
 function loadState(outputPath: string): DownloadState | null {
     const p = sidecarPath(outputPath);
-    if (!existsSync(p)) return null;
+    // Only a regular file of ours: a symlink planted at the sidecar name is
+    // never read through.
+    if (!isPlainFile(p)) return null;
     try {
         return JSON.parse(readFileSync(p, "utf8"));
     } catch {
@@ -185,13 +187,30 @@ function loadState(outputPath: string): DownloadState | null {
     }
 }
 
-function saveState(outputPath: string, state: DownloadState): void {
-    const tmp = `${sidecarPath(outputPath)}.${process.pid}.tmp`;
+/**
+ * Persist resume state next to the output (bounty report 2026-12-18,
+ * ct_iAQ2). The temp name used to be the predictable
+ * `<output>.dosya-download.<pid>.tmp`, written with writeFileSync, which
+ * follows a symlink: another local account that could add entries to the
+ * download directory planted a link there and the CLI overwrote the link's
+ * target (a shell startup file) as the downloading user. The temp file is
+ * now created exclusively (O_EXCL refuses an existing file or link) with a
+ * random name and mode 0600, then renamed over the sidecar; rename replaces
+ * a link at the sidecar name rather than writing through it.
+ */
+export function saveState(outputPath: string, state: DownloadState): void {
+    let tmp: string | null = null;
     try {
-        writeFileSync(tmp, JSON.stringify(state));
+        const created = openExclusiveTemp(sidecarPath(outputPath));
+        tmp = created.path;
+        try {
+            writeSync(created.fd, JSON.stringify(state));
+        } finally {
+            closeSync(created.fd);
+        }
         renameSync(tmp, sidecarPath(outputPath));
     } catch (err) {
-        try { unlinkSync(tmp); } catch { /* nothing to clean up */ }
+        if (tmp) { try { unlinkSync(tmp); } catch { /* nothing to clean up */ } }
         debug(`Could not persist resume state: ${(err as Error).message}`);
     }
 }
@@ -711,7 +730,9 @@ export function openParallelOutput(outputPath: string, resuming: boolean): numbe
         | (resuming ? 0 : fsConstants.O_CREAT | fsConstants.O_TRUNC)
         | (fsConstants.O_NOFOLLOW ?? 0);
     try {
-        return openSync(outputPath, flags, 0o644);
+        // Owner-only, like every other download path (bounty report
+        // 2026-12-18, ct_jFGa).
+        return openSync(outputPath, flags, 0o600);
     } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ELOOP") {
             throw new Error(`Refusing to write to ${outputPath}: it is a symbolic link. Remove it or choose another --output path.`);
@@ -1186,7 +1207,14 @@ export async function download(args: string[], flags: Record<string, string>): P
         if (!resuming) {
             try { unlinkSync(partPath); } catch { /* none there */ }
         }
-        const fd = openSync(partPath, resuming ? "r+" : "wx");
+        // Owner-only (bounty report 2026-12-18, ct_jFGa): the parallel path
+        // used the default 0666 & umask, so a large download was readable by
+        // other local accounts while a small one (openExclusiveTemp) was not.
+        // A resume never follows a link planted at the part name after the
+        // isPlainFile check above.
+        const fd = resuming
+            ? openSync(partPath, fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0))
+            : openSync(partPath, "wx", 0o600);
         if (!resuming) ftruncateSync(fd, totalSize);
 
         // Save initial state

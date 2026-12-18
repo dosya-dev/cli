@@ -14,6 +14,7 @@ import type { RemoteFile } from "./types";
 import { isSafeRelPath } from "./safe-path";
 import { debug } from "../output";
 import { ApiError } from "../errors";
+import { sourceFile } from "../pinned-source";
 
 /** Default concurrent transfers for sync (tunable via config `sync_parallel`). */
 export const DEFAULT_SYNC_PARALLEL = 8;
@@ -407,7 +408,7 @@ export class SyncRemote {
                     // whether those bytes are one state of the file.
                     const before = fileIdentity(item.localPath);
                     if (before.size !== item.size) throw new FileChangedDuringUploadError(item.localPath, `it is ${before.size} bytes, the upload was opened for ${item.size}`);
-                    const body = await Bun.file(item.localPath).arrayBuffer();
+                    const body = await sourceFile(item.localPath).arrayBuffer();
                     const sha256 = new Bun.CryptoHasher("sha256").update(new Uint8Array(body)).digest("hex");
                     const changed = await contentStillMatches(item.localPath, before, fileIdentity(item.localPath), sha256);
                     if (changed) throw new FileChangedDuringUploadError(item.localPath, changed);
@@ -568,7 +569,7 @@ export class SyncRemote {
 
         const res = await this.client.request<{ file?: { id: string; version?: number; created_at?: number; size_bytes?: number } }>(uploadUrl, {
             method: "PUT",
-            rawBody: Bun.file(localPath).stream(),
+            rawBody: sourceFile(localPath).stream(),
             headers: { "Content-Type": mime || "application/octet-stream", "Content-Length": String(size), [SHA256_HEADER]: sha256, ...SYNC_HEADER },
             timeout: getLongTimeout(600_000),
         });
@@ -663,7 +664,7 @@ export class SyncRemote {
 
         if (toUpload.length > 0) {
             const urls = await this.chunksPresign(toUpload.map(c => ({ hash: c.hash, size: c.size })), region);
-            const file = Bun.file(localPath);
+            const file = sourceFile(localPath);
             for (const c of toUpload) {
                 const url = urls.get(c.hash);
                 if (!url) throw new Error(`no presigned url for chunk ${c.hash.slice(0, 8)}`);
