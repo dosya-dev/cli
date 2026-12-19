@@ -24,7 +24,9 @@
  * A new version or a new name on the server is a new event and is reported
  * again.
  */
-import { sensitiveDownloadPathReason } from "./sensitive-path";
+import { realpathSync } from "fs";
+import { resolve } from "path";
+import { sensitiveDownloadPathReason, sensitiveRootReason } from "./sensitive-path";
 import { realRelPath } from "./safe-path";
 import type { RemoteFile, SensitiveRefusal, SyncAction } from "./types";
 
@@ -50,10 +52,25 @@ export interface SensitiveSkip {
  * matched by the directory's real name.
  */
 export function sensitiveSyncPathReason(root: string, relPath: string): string | null {
+    const rooted = sensitiveRootLocation(root);
+    if (rooted) return rooted;
     const spelled = sensitiveDownloadPathReason(relPath);
     if (spelled) return spelled;
     const real = realRelPath(root, relPath);
     return real === null || real === "" ? null : sensitiveDownloadPathReason(real);
+}
+
+/**
+ * Why `root` itself is a sensitive place (see sensitiveRootReason), judged by
+ * the path as given and by its real path, so a symlink to ~/.ssh counts too.
+ */
+export function sensitiveRootLocation(root: string): string | null {
+    const abs = resolve(root);
+    const given = sensitiveRootReason(abs);
+    if (given) return given;
+    let real: string;
+    try { real = realpathSync.native(abs); } catch { return null; }
+    return real === abs ? null : sensitiveRootReason(real);
 }
 
 /**

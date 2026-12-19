@@ -1,3 +1,4 @@
+import { randomInt } from "crypto";
 import { join } from "path";
 import { readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync, existsSync, openSync, closeSync, statSync } from "fs";
 import { getConfigDir } from "./config";
@@ -105,7 +106,7 @@ export function loadBookmark(apiBase: string, now = Date.now()): string | null {
 export function saveBookmark(apiBase: string, bookmark: string, now = Date.now()): boolean {
     if (!isWellFormedBookmark(bookmark)) return false;
     const target = bookmarkStorePath();
-    const tmp = `${target}.${process.pid}.tmp`;
+    const tmp = `${target}.${process.pid}${randomInt(1_000_000_000)}.tmp`; // random + "wx": no planted link is written through
     const lockPath = `${target}.lock`;
     let lock: number | null = null;
     try {
@@ -124,7 +125,7 @@ export function saveBookmark(apiBase: string, bookmark: string, now = Date.now()
             return false;
         }
         const body: Stored = { api_base: apiBase, bookmark, saved_at: now };
-        writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 });
+        writeFileSync(tmp, JSON.stringify(body), { mode: 0o600, flag: "wx" });
         renameSync(tmp, target);
         return true;
     } catch (err) {

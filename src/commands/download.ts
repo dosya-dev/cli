@@ -1,4 +1,4 @@
-import { join, dirname } from "path";
+import { join } from "path";
 import { existsSync, statSync, lstatSync, constants as fsConstants, mkdirSync, openSync, writeSync, closeSync, ftruncateSync, readFileSync, unlinkSync, renameSync } from "fs";
 import { StallTimer } from "../stall";
 import { formatBytes } from "@dosya-dev/shared";
@@ -8,8 +8,10 @@ import { ProgressBar } from "../progress";
 import { getLongTimeout, onInterrupt } from "../runtime";
 import { Resolver } from "../resolver";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
-import { resolveRealWithinRoot, unsafeLocalPathReason, openExclusiveTemp, downloadToExclusiveTemp } from "../sync/safe-path";
+import { resolveRealWithinRoot, unsafeLocalPathReason, openExclusiveTemp } from "../sync/safe-path";
+import { pinDestination, checkPinnedDestination, downloadIntoPinned, renameWithinPinned } from "../sync/pinned-dest";
 import { sensitiveDownloadPathReason } from "../sync/sensitive-path";
+import { sensitiveRootLocation } from "../sync/sensitive-sync";
 import { printJson, fatal, fatalError, log, debug, targetFailureOutcome, EXIT } from "../output";
 import { sha256File } from "../hash";
 
@@ -939,7 +941,9 @@ async function downloadRecursive(
                 // not exist yet. Those destinations need an explicit opt-in.
                 // See sync/sensitive-path.ts.
                 if (!allowSensitive) {
-                    const why = sensitiveDownloadPathReason(f.relPath);
+                    // The root counts too: `--output ~/.ssh` makes a plain
+                    // `authorized_keys` the live login list (ct_bpMR).
+                    const why = sensitiveRootLocation(outDir) ?? sensitiveDownloadPathReason(f.relPath);
                     if (why) throw new Error(`skipped because ${why}. Use --allow-sensitive to download it.`);
                 }
                 // Never clobber a local file without --force, same as single-file
@@ -948,7 +952,11 @@ async function downloadRecursive(
                 // replace the one in the project being downloaded into.
                 const exists = "already exists. Use --force to overwrite.";
                 if (!isForce && existsSync(full)) throw new Error(exists);
-                mkdirSync(dirname(full), { recursive: true });
+                // Pin the destination folder before the fetch (see
+                // sync/pinned-dest.ts): a folder swapped for a symlink while
+                // the body streams fails this file instead of writing through
+                // the link to somewhere outside the output folder.
+                const pin = pinDestination(outDir, full);
                 const stall = new StallTimer();
                 let tmp: string;
                 let etag: string | null;
@@ -956,8 +964,9 @@ async function downloadRecursive(
                     const res = await fetch(u.url, { signal: stall.signal });
                     if (!res.ok) throw new Error(`HTTP ${res.status}`);
                     etag = normalizeEtag(res.headers.get("etag"));
-                    // A fresh exclusive temp file, never one that is already there.
-                    tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
+                    // A fresh exclusive temp file, never one that is already
+                    // there, in the folder that was pinned.
+                    tmp = await downloadIntoPinned(res, pin, () => stall.touch());
                 } finally {
                     stall.clear();
                 }
@@ -970,12 +979,17 @@ async function downloadRecursive(
                     try { unlinkSync(tmp); } catch { /* already gone */ }
                     throw err;
                 }
-                // Re-check: the file may have appeared during the fetch.
-                if (!isForce && existsSync(full)) {
-                    unlinkSync(tmp);
-                    throw new Error(exists);
+                // Re-check, on the pinned folder: the file may have appeared
+                // during the fetch, or a folder on the way may have been
+                // swapped for a link.
+                try {
+                    checkPinnedDestination(pin);
+                    if (!isForce && existsSync(pin.target)) throw new Error(exists);
+                    renameWithinPinned(pin, tmp);
+                } catch (err) {
+                    try { unlinkSync(tmp); } catch { /* already gone */ }
+                    throw err;
                 }
-                renameSync(tmp, full);
                 downloaded++;
                 if (!isJson && process.stderr.isTTY) process.stderr.write(`\r  ${downloaded}/${files.length} files`);
             } catch (err) {
@@ -1066,7 +1080,7 @@ export async function download(args: string[], flags: Record<string, string>): P
             // trips the overwrite prompt below. An explicit `--output FILE`
             // is the user's own choice and skips this. See sync/sensitive-path.ts.
             if (flags["allow-sensitive"] === undefined) {
-                const why = sensitiveDownloadPathReason(meta.name);
+                const why = sensitiveRootLocation(dir) ?? sensitiveDownloadPathReason(meta.name);
                 if (why) fatal(`Refusing to write ${JSON.stringify(meta.name)} because ${why}. Use --allow-sensitive, or name the file yourself with --output <file>.`, EXIT.ERROR);
             }
             return full!;

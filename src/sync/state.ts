@@ -1,3 +1,4 @@
+import { randomInt } from "crypto";
 import { join } from "path";
 import { mkdirSync, existsSync, writeFileSync, renameSync, unlinkSync, readFileSync } from "fs";
 import { syncStateDir } from "./config";
@@ -105,9 +106,9 @@ export function saveState(state: SyncPairState): void {
     const dir = syncStateDir();
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const target = statePath(state.pairId);
-    const tmp = `${target}.${process.pid}.tmp`;
+    const tmp = `${target}.${process.pid}${randomInt(1_000_000_000)}.tmp`; // random + "wx": no planted link is written through
     try {
-        writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+        writeFileSync(tmp, JSON.stringify(state), { mode: 0o600, flag: "wx" });
         renameSync(tmp, target);
     } catch (err) {
         try { unlinkSync(tmp); } catch { /* nothing to clean up */ }

@@ -1,5 +1,6 @@
+import { randomInt } from "crypto";
 import { homedir, userInfo } from "os";
-import { join, isAbsolute, relative, resolve, dirname, basename } from "path";
+import { join, isAbsolute, relative, resolve, dirname, basename, sep } from "path";
 import { mkdirSync, existsSync, chmodSync, unlinkSync, renameSync, writeFileSync, statSync, readFileSync, realpathSync } from "fs";
 import { EXIT, fatal, warn } from "./output";
 import { isCompiledBinary } from "./runtime";
@@ -82,7 +83,9 @@ function canonical(p: string): string {
 /** True when `child` is strictly inside `parent` (both absolute). */
 function isInside(child: string, parent: string): boolean {
     const rel = relative(canonical(parent), canonical(child));
-    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+    // A segment test, not a prefix test: "..config/dosya" is a folder named
+    // "..config" INSIDE parent, not a step up out of it.
+    return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
 }
 
 /**
@@ -234,9 +237,9 @@ export async function saveConfig(config: DosyaConfig): Promise<void> {
     // the file 0644 and fixing it up leaves a window where the API key is
     // world-readable, which matters whenever the config dir itself is not 0700
     // (e.g. a `~/.dosya` the user created by hand).
-    const tmpFile = `${CONFIG_FILE}.${process.pid}.tmp`;
+    const tmpFile = `${CONFIG_FILE}.${process.pid}${randomInt(1_000_000_000)}.tmp`; // random + "wx": no planted link is written through
     try {
-        writeFileSync(tmpFile, JSON.stringify(config, null, 2), { mode: 0o600 });
+        writeFileSync(tmpFile, JSON.stringify(config, null, 2), { mode: 0o600, flag: "wx" });
         // writeFileSync honours mode only when creating; enforce it either way
         chmodSync(tmpFile, 0o600);
         renameSync(tmpFile, CONFIG_FILE);

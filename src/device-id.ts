@@ -1,3 +1,4 @@
+import { randomInt } from "crypto";
 import { randomUUID } from "crypto";
 import { join } from "path";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
@@ -73,9 +74,9 @@ export function deviceIdPath(): string {
  * the id is a secret - it is not, and nothing downstream may treat it as one.
  */
 function persist(path: string, deviceId: string): void {
-    const tmpFile = `${path}.${process.pid}.tmp`;
+    const tmpFile = `${path}.${process.pid}${randomInt(1_000_000_000)}.tmp`; // random + "wx": no planted link is written through
     try {
-        writeFileSync(tmpFile, `${JSON.stringify({ deviceId }, null, 2)}\n`, { mode: 0o600 });
+        writeFileSync(tmpFile, `${JSON.stringify({ deviceId }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
         renameSync(tmpFile, path);
     } catch (err) {
         try { unlinkSync(tmpFile); } catch { /* nothing to clean up */ }

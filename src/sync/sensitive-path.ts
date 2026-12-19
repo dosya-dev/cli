@@ -150,6 +150,20 @@ const SENSITIVE_DIRS = new Set([
     ".subversion",
     ".bazaar",
     ".codeium",
+    // Bounty reports 2026-12-19/20: more homes a tool loads code from on its
+    // own. Hammerspoon runs init.lua at login; Haskell (stack, cabal, ghcup),
+    // Lean (elan) and OCaml (opam) toolchain homes hold the binaries and
+    // config the next build runs; Vagrant loads its plugins; Woodpecker and
+    // Buildkite pipelines run on the next push.
+    ".hammerspoon",
+    ".stack",
+    ".cabal",
+    ".ghcup",
+    ".elan",
+    ".opam",
+    ".vagrant.d",
+    ".woodpecker",
+    ".buildkite",
 ]);
 
 /** A file with one of these names is sensitive wherever it lands. */
@@ -307,6 +321,58 @@ const SENSITIVE_FILES = new Set([
     ".mongoshrc.js",
     ".mongorc.js",
     ".sbclrc",
+    // Bounty reports 2026-12-19/20. pylint runs a config's init-hook as
+    // Python at start; mksh and yash read these rc files; WezTerm runs its
+    // Lua config and Alacritty starts the [shell] program its config names;
+    // ghci and the OCaml toplevel run their startup scripts; mbsync runs
+    // PassCmd; Claude Code starts the mcpServers its config lists.
+    ".pylintrc",
+    "pylintrc",
+    ".mkshrc",
+    ".yashrc",
+    ".yash_profile",
+    ".wezterm.lua",
+    ".alacritty.toml",
+    ".alacritty.yml",
+    "jupyter_config.py",
+    ".ghci",
+    ".ocamlinit",
+    ".mbsyncrc",
+    ".claude.json",
+    // Wherever the folder is synced to: a sync root of ~/.ssh makes the bare
+    // name authorized_keys the live login list.
+    "authorized_keys",
+    "authorized_keys2",
+    // Every Lefthook spelling (YAML, TOML, JSON, with or without the dot,
+    // and the -local overrides) and prek's config: hooks on the next commit.
+    "lefthook.yaml",
+    ".lefthook.yaml",
+    "lefthook.toml",
+    ".lefthook.toml",
+    "lefthook.json",
+    ".lefthook.json",
+    "lefthook-local.yaml",
+    ".lefthook-local.yaml",
+    "lefthook-local.toml",
+    ".lefthook-local.toml",
+    "lefthook-local.json",
+    ".lefthook-local.json",
+    ".pre-commit-config.yml",
+    "prek.toml",
+    ".prek.toml",
+    // More CI pipelines a push runs.
+    "jenkinsfile",
+    ".drone.yml",
+    ".drone.yaml",
+    ".woodpecker.yml",
+    ".woodpecker.yaml",
+    "appveyor.yml",
+    ".appveyor.yml",
+    ".cirrus.yml",
+    ".cirrus.star",
+    "bitbucket-pipelines.yaml",
+    "azure-pipelines.yaml",
+    ".gitlab-ci.yaml",
 ]);
 
 /** File-name shapes that are sensitive wherever they land. */
@@ -415,4 +481,23 @@ export function sensitiveDownloadPathReason(relPath: string, opts: { directory?:
         }
     }
     return null;
+}
+
+/**
+ * Why a download or sync ROOT is itself a sensitive place, or null.
+ *
+ * The per-file check only sees the path below the root, so a root of `~/.ssh`
+ * turned the harmless-looking name `authorized_keys` into the live login list
+ * (bounty report 2026-12-19, ct_bpMR). The root's absolute path is judged as a
+ * folder: a root that is, or is inside, a sensitive directory or auto-loaded
+ * run makes every file written under it sensitive. Over-matching only costs a
+ * refusal the user can lift with --allow-sensitive.
+ */
+export function sensitiveRootReason(absRoot: string): string | null {
+    const segs = absRoot.split(/[\\/]+/).filter(s => s.length > 0);
+    // A drive letter ("C:") is not a name.
+    if (segs.length > 0 && /^[A-Za-z]:$/.test(segs[0])) segs.shift();
+    if (segs.length === 0) return null;
+    const why = sensitiveDownloadPathReason(segs.join("/"), { directory: true });
+    return why ? `the folder it is written to (${absRoot}) is a sensitive location: ${why}` : null;
 }

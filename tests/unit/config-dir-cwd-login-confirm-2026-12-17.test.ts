@@ -81,11 +81,15 @@ describe("a relative HOME (checked in a child: os.homedir() is read once per pro
         runCli(args, { HOME: home }, { cwd: repo, unsetEnv: ["XDG_CONFIG_HOME", "DOSYA_API_KEY", "DOSYA_API_BASE"] });
 
     it("never yields a config dir under the current folder: credentials are refused", async () => {
-        // Bun's userInfo().homedir follows $HOME too, so there is no trustworthy
-        // absolute home left; the CLI must refuse rather than use ./.dosya.
+        // Where Bun's userInfo().homedir follows $HOME too (macOS) there is no
+        // trustworthy absolute home left, and the CLI must refuse (exit 2).
+        // Where it reads the passwd entry (newer Bun on Linux) the config dir
+        // is the real ~/.dosya, outside this folder, with no key: exit 3.
+        // Either way ./.dosya is never used and nothing is sent.
         const r = await child(["whoami"], ".");
-        expect(r.exitCode).toBe(2);
-        expect(r.stderr).toContain("not an absolute path");
+        if (r.exitCode === 2) expect(r.stderr).toContain("not an absolute path");
+        else expect(r.exitCode).toBe(3);
+        expect(existsSync(join(repo, ".dosya"))).toBe(false);
         expect(seen).toEqual([]);
     });
     it("is honoured when absolute", async () => {

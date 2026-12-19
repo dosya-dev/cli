@@ -4,7 +4,8 @@ import { stat } from "fs/promises";
 import { loadConfig } from "../config";
 import { debug } from "../output";
 import { SyncRemote, ChangedAfterUploadError, remoteFolderPaths, DEFAULT_SYNC_PARALLEL, UPLOAD_STREAM_THRESHOLD, type UploadItem } from "./remote";
-import { resolveRealWithinRoot, landsInExcluded, unsafeLocalPathReason, downloadToExclusiveTemp } from "./safe-path";
+import { resolveRealWithinRoot, landsInExcluded, unsafeLocalPathReason } from "./safe-path";
+import { pinDestination, checkPinnedDestination, downloadIntoPinned, renameWithinPinned } from "./pinned-dest";
 import { pairExcludes } from "./config";
 import { sensitiveSyncPathReason, sensitiveRefusalMessage } from "./sensitive-sync";
 import { isPermanentSyncError, PERMANENT_HINT, type RefusedAction } from "./permanent";
@@ -677,29 +678,39 @@ async function applyActionsPinned(
                 try {
                     const u = byId.get(a.remoteId);
                     if (!u) throw new Error("no download url returned");
-                    mkdirSync(dirname(full), { recursive: true });
+                    // Pin the destination folder before the fetch (see
+                    // pinned-dest.ts): a folder swapped for a symlink while
+                    // the body streams fails this file instead of writing
+                    // through the link to somewhere outside the root.
+                    const pin = pinDestination(root, full);
                     const res = await fetch(u.url, { signal: stall.signal });
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
                     // Stream into a fresh exclusive temp file: an existing file
                     // or symlink at the temp name is never truncated or written
                     // through. The body is read by one reader only (no Bun.write
                     // on the same response, which hangs once res.body is touched).
-                    tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
+                    tmp = await downloadIntoPinned(res, pin, () => stall.touch());
                     stall.clear();
                     const rf = remoteFiles?.get(a.remoteId);
                     await verifyDownload(tmp, { size: rf?.size ?? a.size, contentHash: rf?.contentHash });
+                    checkPinnedDestination(pin);
+                    // The no-clobber check again, on the folder that was
+                    // pinned: a file that appeared during the fetch is not ours.
+                    if (a.kind === "download-new" && existsSync(pin.target)) {
+                        throw new Error(`refused: a local file appeared at ${a.localPath} during the download and is not part of this sync`);
+                    }
                     // An update replaces only the file it was planned for.
                     // Anything else now at the path (edited since the scan,
                     // or a different file altogether) is kept as a
                     // conflicted copy, never written over.
-                    if (a.kind === "download-update" && a.expectLocal && localNoLongerMatches(full, a.expectLocal)) {
-                        renameSync(full, uniqueConflictPath(root, a.localPath));
+                    if (a.kind === "download-update" && a.expectLocal && localNoLongerMatches(pin.target, a.expectLocal)) {
+                        renameWithinPinned(pin, pin.target, join(pin.dir, basename(uniqueConflictPath(root, a.localPath))));
                         conflicts++;
                         debug(`sync: ${a.localPath} is not the file the plan saw; kept it as a conflicted copy`);
                     }
-                    renameSync(tmp, full);
+                    renameWithinPinned(pin, tmp);
                     tmp = null;
-                    const st = await stat(full); // local truth for the state record
+                    const st = await stat(pin.target); // local truth for the state record
                     results.downloaded.push({ remoteId: a.remoteId, relPath: a.relPath, mtimeMs: st.mtimeMs, size: st.size });
                     applied++;
                     downDone++; downBytes += a.size ?? u.size ?? 0; reportDown();
@@ -766,16 +777,17 @@ async function applyActionsPinned(
                 try {
                     const u = byId.get(p.remoteId);
                     if (!u) throw new Error("no download url returned");
-                    mkdirSync(dirname(full), { recursive: true });
+                    // Pinned like the downloads above (see pinned-dest.ts).
+                    const pin = pinDestination(root, full);
                     const res = await fetch(u.url, { signal: stall.signal });
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
-                    tmp = await downloadToExclusiveTemp(res, full, () => stall.touch());
+                    tmp = await downloadIntoPinned(res, pin, () => stall.touch());
                     stall.clear();
                     const rf = remoteFiles?.get(p.remoteId);
                     await verifyDownload(tmp, { size: rf?.size ?? p.size, contentHash: rf?.contentHash });
-                    renameSync(tmp, full);
+                    renameWithinPinned(pin, tmp);
                     tmp = null;
-                    const st = await stat(full);
+                    const st = await stat(pin.target);
                     results.downloaded.push({ remoteId: p.remoteId, relPath: p.relPath, mtimeMs: st.mtimeMs, size: st.size });
                     applied++;
                     downDone++; downBytes += p.size ?? u.size ?? 0; reportDown();

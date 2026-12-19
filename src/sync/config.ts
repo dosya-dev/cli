@@ -1,3 +1,4 @@
+import { randomInt } from "crypto";
 import { join } from "path";
 import { mkdirSync, existsSync, writeFileSync, renameSync, unlinkSync, readFileSync, readdirSync, lstatSync, rmSync } from "fs";
 import { randomBytes } from "crypto";
@@ -66,9 +67,9 @@ export function loadSyncConfig(): SyncConfig {
 export function saveSyncConfig(config: SyncConfig): void {
     const dir = syncDir();
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${syncConfigPath()}.${process.pid}.tmp`;
+    const tmp = `${syncConfigPath()}.${process.pid}${randomInt(1_000_000_000)}.tmp`; // random + "wx": no planted link is written through
     try {
-        writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600 });
+        writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600, flag: "wx" });
         renameSync(tmp, syncConfigPath());
     } catch (err) {
         try { unlinkSync(tmp); } catch { /* nothing to clean up */ }
