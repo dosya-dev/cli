@@ -29,6 +29,11 @@
  * `.config/systemd/user/` all passed a per-app list).
  */
 const SENSITIVE_DIRS = new Set([
+    // Python runs the import lines of every .pth file here at interpreter
+    // start, and imports any module placed here (bounty email 2026-12-20).
+    // Judged by folder, not by a .pth extension, which PyTorch models share.
+    "site-packages",
+    "dist-packages",
     // Version control, keys and cloud credentials. Their config can name a
     // command to run (git hooks and core.sshCommand, aws credential_process,
     // kube exec plugins) or grants access outright (authorized_keys).
@@ -339,6 +344,28 @@ const SENSITIVE_FILES = new Set([
     ".ocamlinit",
     ".mbsyncrc",
     ".claude.json",
+    // Bounty email 2026-12-20 (gufron sadudu): PHP reads .user.ini / php.ini
+    // from the served folder (auto_prepend_file runs code), Apache and IIS
+    // read .htaccess / web.config, and .htpasswd is a login list. The rc
+    // files run code on start: Elixir iex, Erlang, Octave, R, the Perl
+    // debugger, radare2, ack's --pager, and aider's config picks the model
+    // and the commands it runs.
+    ".user.ini",
+    "php.ini",
+    ".htaccess",
+    "web.config",
+    ".htpasswd",
+    ".iex.exs",
+    ".erlang",
+    ".octaverc",
+    ".renviron",
+    "rprofile.site",
+    ".perldb",
+    ".radare2rc",
+    ".ackrc",
+    ".gemrc",
+    ".aider.conf.yml",
+    ".aider.conf.yaml",
     // Wherever the folder is synced to: a sync root of ~/.ssh makes the bare
     // name authorized_keys the live login list.
     "authorized_keys",
@@ -452,6 +479,27 @@ function normalizeSegment(seg: string): string {
 }
 
 /**
+ * A short (8.3) name alias: a base of one to seven characters, `~`, a number,
+ * eight characters at most before an optional extension of up to three.
+ *
+ * FAT32 gives every long name such an alias, and so does NTFS on volumes that
+ * keep 8.3 names (the Windows system drive, by default). Opening the alias
+ * opens the long name, on Windows and through the macOS and Linux FAT drivers
+ * alike: `VSCODE~1/tasks.json` is `.vscode/tasks.json`, `SSH~1` is `.ssh`,
+ * `GITHUB~1/WORKFL~1` is `.github/workflows` (bounty report 2026-12-18,
+ * ms10). Which long name an alias stands for depends on what else the folder
+ * holds, so none of them is judged: an alias-shaped segment is refused
+ * outright. Real files are rarely named this way, and over-matching only
+ * costs a refusal the user can lift.
+ */
+const SHORT_NAME_ALIAS = /^([^~.\s]+)~([0-9]+)(?:\.[^.\s]{1,3})?$/;
+
+function isShortNameAlias(seg: string): boolean {
+    const m = SHORT_NAME_ALIAS.exec(seg);
+    return m !== null && m[1].length + 1 + m[2].length <= 8;
+}
+
+/**
  * Why `relPath` (forward-slash separated, relative to the download root) is a
  * sensitive destination, or null when it is not.
  *
@@ -469,8 +517,10 @@ export function sensitiveDownloadPathReason(relPath: string, opts: { directory?:
         // A trailing-dot strip turns ".git." into ".git" but also "." into "";
         // only real names are matched.
         if (seg && SENSITIVE_DIRS.has(seg)) return `it is inside ${seg}/`;
+        if (isShortNameAlias(seg)) return `it is inside ${seg}/, a short (8.3) name that some disks open as a longer one`;
     }
     const last = segs[segs.length - 1];
+    if (isShortNameAlias(last)) return `${last} is a short (8.3) name that some disks open as a longer one`;
     if (SENSITIVE_DIRS.has(last)) return `it is named ${last}`;
     if (SENSITIVE_FILES.has(last) || SENSITIVE_FILE_PATTERNS.some(re => re.test(last))) {
         return `${last} runs or configures code when it is read`;

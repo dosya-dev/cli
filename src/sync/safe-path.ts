@@ -37,7 +37,9 @@ export function isSafeRelPath(relPath: string): boolean {
 }
 
 /** Windows device names. They are reserved with any extension too ("CON.txt"). */
-const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])$/i;
+// CONIN$ / CONOUT$ are the console input and output devices (ct_vfuR); COM0 /
+// LPT0 are reserved too. Same list as the desktop sync rules (ignore-rules.ts).
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])$/i;
 
 /**
  * Why one remote-supplied name segment must not be written on Windows, or

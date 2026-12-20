@@ -1,4 +1,5 @@
-import { existsSync, chmodSync, renameSync, unlinkSync, copyFileSync } from "fs";
+import { existsSync, renameSync, unlinkSync, copyFileSync, openSync, writeSync, fchmodSync, closeSync } from "fs";
+import { randomInt } from "crypto";
 import pkg from "../../package.json";
 import { loadConfig, resolveApiBase } from "../config";
 import { isCompiledBinary } from "../runtime";
@@ -167,10 +168,9 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
     }
     log("Checksum verified.");
 
-    const tmpPath = binaryPath + ".tmp";
+    let tmpPath: string | null = null;
     try {
-        await Bun.write(tmpPath, binary);
-        chmodSync(tmpPath, 0o755);
+        tmpPath = writeNewBinaryTemp(binaryPath, new Uint8Array(binary));
 
         // Sign on macOS so Gatekeeper doesn't kill the replaced binary
         if (process.platform === "darwin") {
@@ -193,7 +193,7 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
             unlinkSync(tmpPath);
         }
     } catch (err) {
-        if (existsSync(tmpPath)) {
+        if (tmpPath && existsSync(tmpPath)) {
             try { unlinkSync(tmpPath); } catch {}
         }
 
@@ -205,4 +205,28 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
     }
 
     log(`Upgraded to ${latestVersion}.`);
+}
+
+/**
+ * Write the new binary beside the old one under a fresh random name, created
+ * with O_EXCL so a planted file or symlink at that name is refused rather
+ * than followed (ct_cHla: the fixed "<binary>.tmp" name let anyone who can
+ * write the install directory point it at another file, which upgrade then
+ * overwrote and made 0755, also under sudo). The mode is set on the open
+ * descriptor, never by path. Returns the temp path, ready to rename.
+ */
+export function writeNewBinaryTemp(binaryPath: string, bytes: Uint8Array): string {
+    const tmpPath = `${binaryPath}.${process.pid}${randomInt(1_000_000_000)}.tmp`;
+    const fd = openSync(tmpPath, "wx", 0o700);
+    try {
+        let off = 0;
+        while (off < bytes.length) off += writeSync(fd, bytes, off, bytes.length - off);
+        fchmodSync(fd, 0o755);
+    } catch (err) {
+        closeSync(fd);
+        try { unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
+    closeSync(fd);
+    return tmpPath;
 }
