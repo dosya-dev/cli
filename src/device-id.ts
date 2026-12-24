@@ -2,7 +2,7 @@ import { randomInt } from "crypto";
 import { randomUUID } from "crypto";
 import { join } from "path";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
-import { getConfigDir } from "./config";
+import { getConfigDir, isConfigDirSafe } from "./config";
 
 /**
  * A stable identity for THIS INSTALLATION of the CLI.
@@ -91,9 +91,12 @@ function persist(path: string, deviceId: string): void {
  * requests, and a device identity failing must never be able to stop a sync: a
  * read-only home directory, a full disk or a corrupt file all degrade to an
  * in-memory id that lasts for this process and starts over next run - the same
- * degradation as a reinstall, which the watchdog already handles.
+ * degradation as a reinstall, which the watchdog already handles. The same
+ * goes for a config dir inside the project the command runs from (see
+ * configDirProblem): nothing is read from it or written to it.
  */
 export function loadOrCreateDeviceId(): string {
+    if (!isConfigDirSafe()) return randomUUID();
     const path = deviceIdPath();
     try {
         const parsed = JSON.parse(readFileSync(path, "utf8")) as { deviceId?: unknown };

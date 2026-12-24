@@ -18,11 +18,12 @@ export interface ScanResult {
      */
     unreadable: string[];
     /**
-     * Paths that exist on disk but were not scanned, and why. "too-deep" (a
+     * Paths that exist but were not scanned, and why. "too-deep" (a
      * folder past MAX_DEPTH; nothing under it was seen) and "too-large" (a
      * file over MAX_FILE_SIZE) also set `incomplete`: files there are not
      * synced, and must never read as deleted. "not-regular" (a symlink,
-     * socket, device...) and "other-filesystem" (--one-file-system) are left
+     * socket, device...), "other-filesystem" (--one-file-system) and
+     * "in-icloud" (macOS took it off the disk, see icloudStandInFor) are left
      * out on purpose and do not; the reconciler still never deletes the
      * server copy of a tracked file found at one of them.
      */
@@ -31,7 +32,17 @@ export interface ScanResult {
 
 export interface SkippedPath {
     path: string;
-    reason: "too-deep" | "too-large" | "not-regular" | "other-filesystem";
+    reason: "too-deep" | "too-large" | "not-regular" | "other-filesystem" | "in-icloud";
+}
+
+/**
+ * The name a small ".photo.jpg.icloud" file stands for, or null. "Optimise Mac
+ * Storage" on macOS 13 and older takes a file off the disk and leaves that in
+ * its place. The file is in iCloud, not deleted, and the stand-in is not the
+ * file. A document that is a folder (.pages) gets one as well.
+ */
+export function icloudStandInFor(name: string): string | null {
+    return /^\.(.+)\.icloud$/is.exec(name)?.[1] ?? null;
 }
 
 /**
@@ -95,7 +106,7 @@ const STAT_BATCH = 256;       // files statted in parallel per batch
  */
 export async function scanLocal(
     root: string,
-    isExcluded: (relPath: string) => boolean,
+    isExcluded: (relPath: string, isFolder: boolean) => boolean,
     opts: ScanOptions = {},
 ): Promise<ScanResult> {
     const entries = new Map<string, LocalEntry>();
@@ -142,9 +153,14 @@ export async function scanLocal(
             for (const listing of listings) {
                 if (!listing) continue;
                 for (const item of listing.entries) {
+                    const standsFor = item.isFile() ? icloudStandInFor(item.name) : null;
+                    if (standsFor !== null) {
+                        skipped.push({ path: relOf(join(listing.dir, standsFor)), reason: "in-icloud" });
+                        continue;
+                    }
                     const full = join(listing.dir, item.name);
                     const rel = relative(root, full).split(sep).join("/");
-                    if (isExcluded(rel)) continue;
+                    if (isExcluded(rel, item.isDirectory())) continue;
 
                     if (item.isDirectory()) {
                         // --one-file-system: don't cross into a mount / pseudo-fs.

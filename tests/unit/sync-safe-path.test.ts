@@ -1,6 +1,6 @@
 import { describe, it, expect } from "bun:test";
 import { resolve, sep } from "path";
-import { isSafeRelPath, resolveWithinRoot } from "../../src/sync/safe-path";
+import { isSafeLocalRelPath, isSafeRelPath, resolveWithinRoot } from "../../src/sync/safe-path";
 
 describe("isSafeRelPath", () => {
     it("accepts ordinary relative paths", () => {
@@ -21,8 +21,19 @@ describe("isSafeRelPath", () => {
     it("rejects absolute, drive-qualified, and UNC paths", () => {
         expect(isSafeRelPath("/etc/passwd")).toBe(false);
         expect(isSafeRelPath("C:\\Windows\\System32")).toBe(false);
+        for (const drive of ["C:", "C:/x", "c:\\x"]) expect(isSafeRelPath(drive), drive).toBe(false);
         expect(isSafeRelPath("\\\\server\\share")).toBe(false);
         expect(isSafeRelPath("\\evil")).toBe(false);
+    });
+
+    it("takes a letter and a colon for a name, but never on Windows", () => {
+        for (const name of ["A:B test.txt", "A: Contracts/a.txt", "x/C:/y"]) {
+            expect(isSafeRelPath(name), name).toBe(true);
+            expect(isSafeLocalRelPath(name, "linux"), name).toBe(true);
+            expect(isSafeLocalRelPath(name, "win32"), name).toBe(false);
+            expect(resolveWithinRoot("/tmp/syncroot", name, "win32"), name).toBeNull();
+        }
+        if (process.platform !== "win32") expect(resolveWithinRoot("/tmp/syncroot", "C:evil")).toBe("/tmp/syncroot/C:evil");
     });
 
     it("rejects NUL and control characters", () => {

@@ -1,8 +1,9 @@
-import { updateConfig, deleteConfig, loadConfig, resolveApiBase, getConfigPath, DEFAULT_API_BASE, storedKeyBaseProblem, assertSafeConfigDir } from "../config";
+import { updateConfig, configDamage, deleteConfig, loadConfig, resolveApiBase, getConfigPath, DEFAULT_API_BASE, storedKeyBaseProblem, assertSafeConfigDir } from "../config";
 import { insecureApiBaseReason } from "../api-base";
 import { createClient, AuthError } from "../client";
 import { fatal, fatalError, log, warn, EXIT } from "../output";
 import { confirm } from "../prompt";
+import { backgroundWatcher, stopBackgroundWatcher } from "../sync/background";
 
 /**
  * Where a person actually gets an API key.
@@ -153,7 +154,7 @@ function requireKeyShape(apiKey: string | undefined): asserts apiKey is string {
 
 export async function login(flags: Record<string, string>): Promise<void> {
     // Before anything is typed or sent: if the key would be saved inside the
-    // folder we run from (a cloned repository's XDG_CONFIG_HOME), stop here.
+    // folder we run from (a cloned repository's XDG_CONFIG_HOME or HOME), stop here.
     assertSafeConfigDir();
 
     // Interactive means we are about to prompt for the key: a person is at
@@ -225,6 +226,21 @@ export async function login(flags: Record<string, string>): Promise<void> {
     }
 }
 
+/** Remove the stored key, say so, and end the background sync that runs on it. */
+async function forgetKey(said: string): Promise<void> {
+    deleteConfig();
+    log(said);
+    const watcher = backgroundWatcher();
+    if (!watcher) return;
+    if (watcher.ownKey) {
+        log(`A background sync (pid ${watcher.pid}) goes on: it was started with a key of its own (--key or DOSYA_API_KEY). Stop it with: dosya sync stop`);
+    } else if (await stopBackgroundWatcher(watcher)) {
+        log(`Stopped the background sync (pid ${watcher.pid}), which used this key.`);
+    } else {
+        warn(`the background sync (pid ${watcher.pid}) still runs with this key and could not be stopped. End that process to stop it.`);
+    }
+}
+
 /**
  * Clear the stored credential, and with --revoke destroy it server-side too.
  *
@@ -233,30 +249,33 @@ export async function login(flags: Record<string, string>): Promise<void> {
  * not: the credential stayed valid until they remembered to open the dashboard.
  */
 export async function logout(flags: Record<string, string> = {}): Promise<void> {
+    // A config dir inside the project we run from is not where your key is:
+    // clearing it and saying "Logged out" would leave the real one in place.
+    assertSafeConfigDir();
+
     if (flags.revoke === undefined) {
-        deleteConfig();
-        log("Logged out.");
-        return;
+        return forgetKey("Logged out.");
     }
 
     const config = await loadConfig();
     const storedKey = config?.api_key;
 
+    // The key in it cannot be told, so it cannot be revoked. The file stays:
+    // it is the only trace of a key that still works.
+    const damage = config ? null : configDamage();
+    if (damage) {
+        fatal(`${damage} The API key in it was not revoked and may still work. Revoke it at ${API_KEYS_URL}, then remove the file with: dosya auth logout`);
+    }
+
     if (!storedKey) {
         // DOSYA_API_KEY is not what `logout` deletes, so revoking it would be a
         // side effect nobody asked for - but letting the user believe a key died
         // when nothing happened is worse. Name the credential that is in play.
-        if (process.env.DOSYA_API_KEY) {
-            log(
-                `No API key stored in ${getConfigPath()}. DOSYA_API_KEY is set in your ` +
+        return forgetKey(process.env.DOSYA_API_KEY
+            ? `No API key stored in ${getConfigPath()}. DOSYA_API_KEY is set in your ` +
                 "environment; this command does not manage it - revoke it at " +
-                API_KEYS_URL,
-            );
-        } else {
-            log("Not authenticated - nothing to revoke.");
-        }
-        deleteConfig();
-        return;
+                API_KEYS_URL
+            : "Not authenticated - nothing to revoke.");
     }
 
     const baseProblem = storedKeyBaseProblem(config);
@@ -269,9 +288,7 @@ export async function logout(flags: Record<string, string> = {}): Promise<void> 
         // Only 401 proves the key is dead. A 403 - an IP allowlist, an
         // active-hours window - means it is alive and merely refused from here.
         if (err instanceof AuthError && err.status === 401) {
-            deleteConfig();
-            log("Stored API key is no longer valid. Cleared local credentials.");
-            return;
+            return forgetKey("Stored API key is no longer valid. Cleared local credentials.");
         }
         // The local copy is the only handle left on a key that is still live -
         // deleting it here would leave the user unable to retry the revoke.
@@ -283,8 +300,7 @@ export async function logout(flags: Record<string, string> = {}): Promise<void> 
         );
     }
 
-    deleteConfig();
-    log("API key revoked. Logged out.");
+    await forgetKey("API key revoked. Logged out.");
 }
 
 /** Whether two API bases share an origin; null when either does not parse. */

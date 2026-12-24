@@ -283,7 +283,7 @@ describe("ct_Gi6pPoQkKT4QeOQuPTZUo: a tracked file that falls out of the local s
         expect(r.plan.some(a => a.kind === "delete-remote")).toBe(false);
         expect(api.paths().has("a.txt")).toBe(true);
         expect(api.paths().has("d/draft.txt")).toBe(true);
-        const line = describeHeldBack(r.heldBack)!;
+        const line = describeHeldBack(r.heldBack, "0123456789ab")!;
         expect(line).toContain("held back 2 deletions");
         expect(line).toContain("1 local path is outside the scan's reach");
         expect(line).not.toContain("could not be read");
@@ -299,7 +299,7 @@ describe("ct_Gi6pPoQkKT4QeOQuPTZUo: a tracked file that falls out of the local s
         try {
             const r = await runCycle(client, pair, false);
             expect(r.heldBack.reason).toBe("local-incomplete");
-            expect(describeHeldBack(r.heldBack)).toContain("could not be read");
+            expect(describeHeldBack(r.heldBack, "0123456789ab")).toContain("could not be read");
         } finally {
             chmodSync(join(root, "locked"), 0o755);
         }

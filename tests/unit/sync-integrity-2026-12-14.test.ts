@@ -19,7 +19,11 @@ import { probeCaseInsensitive, resetCaseProbeCache, saveSyncConfig, syncStateDir
 import { daemonPid, processIdentity } from "../../src/commands/sync";
 import type { SyncPair, RemoteFile } from "../../src/sync/types";
 
-interface FakeFile { id: string; name: string; folder_id: string; body: string; updated_at: number; version: number }
+interface FakeFile {
+    id: string; name: string; folder_id: string; body: string; updated_at: number; version: number;
+    /** Uploaded in parts, and recorded with this size, which is too high. */
+    recordedInParts?: number;
+}
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -76,7 +80,7 @@ beforeAll(() => {
                     return Response.json({ ok: false, error: "listing failed" }, { status: 500 });
                 }
                 const files = [...fake.files.values()].map(f => ({
-                    id: f.id, name: f.name, size_bytes: Buffer.byteLength(f.body), mime_type: null, folder_id: f.folder_id,
+                    id: f.id, name: f.name, size_bytes: f.recordedInParts ?? Buffer.byteLength(f.body), mime_type: null, folder_id: f.folder_id,
                     updated_at: f.updated_at, current_version: f.version,
                     ...(url.searchParams.get("hashes") === "1" && fake.hashes ? { content_hash: sha(f.body) } : {}),
                 }));
@@ -138,7 +142,9 @@ beforeAll(() => {
             if (p.startsWith("/content/")) {
                 const id = p.slice(9);
                 if (fake.downloadFail.has(id)) return new Response("no", { status: 500 });
-                return new Response(fake.downloadBody.get(id) ?? fake.files.get(id)?.body ?? "");
+                return new Response(fake.downloadBody.get(id) ?? fake.files.get(id)?.body ?? "", {
+                    headers: fake.files.get(id)?.recordedInParts ? { etag: `"${"ab".repeat(16)}-7"` } : {},
+                });
             }
             if (req.method === "DELETE" && p.startsWith("/api/files/")) {
                 const id = p.slice("/api/files/".length);
@@ -435,6 +441,21 @@ describe("downloads are checked before they replace anything", () => {
         expect(local("doc.txt")).toBe("correct content v2");
     });
 
+    for (const hashes of [true, false]) {
+        it(`an old file whose recorded size is too high arrives, and is in sync (${hashes ? "with" : "without"} a checksum)`, async () => {
+            fake.hashes = hashes;
+            const id = addFile("old.bin", "all of it");
+            fake.files.get(id)!.recordedInParts = 14;
+            expect((await runCycle(client, pair, false)).failures).toEqual([]);
+            expect(local("old.bin")).toBe("all of it");
+            expect((await runCycle(client, pair, false)).plan).toEqual([]);
+            rmSync(join(root, "old.bin"));
+            writeFileSync(join(root, "other.txt"), "keeps the folder from looking empty");
+            await runCycle(client, pair, false, undefined, { allowMassDelete: true });
+            expect(fake.deleted).toEqual([id]);
+        });
+    }
+
     it("same length, other bytes: rejected by checksum", async () => {
         const id = addFile("doc.txt", "abcdef");
         fake.downloadBody.set(id, "ABCDEF");
@@ -448,9 +469,10 @@ describe("a keep-both conflict on a sensitive path whose pull was refused", () =
     it("still uploads the local edit", () => {
         const remote = new Map<string, RemoteFile>([["r1", { id: "r1", name: ".zshrc", folderId: null, size: 9, updatedAt: 5, version: 2, relPath: ".zshrc" }]]);
         const prev = { r1: { path: ".zshrc", reason: "it is a shell startup file", remoteUpdatedAt: 5, remoteSize: 9, remoteVersion: 2, refusedAt: 1 } };
+        const records = { r1: { remoteId: "r1", remoteName: ".zshrc", remoteFolderId: null, remoteSize: 4, remoteUpdatedAt: 2, remoteVersion: 1, localPath: ".zshrc", localSize: 4, localMtimeMs: 2_000, syncedAt: 2 } };
         const out = gateSensitiveWrites(
-            [{ kind: "conflict", relPath: ".zshrc", remoteId: "r1", localMtimeMs: 1, remoteUpdatedAt: 5, remoteSize: 9 }],
-            prev, remote, { allow: false, dryRun: false },
+            [{ kind: "conflict", relPath: ".zshrc", remoteId: "r1", localMtimeMs: 6_000, remoteUpdatedAt: 5, remoteSize: 9 }],
+            prev, remote, { allow: false, dryRun: false, records, edits: new Map([["r1", { kind: "edited" }]]) },
         );
         expect(out.actions).toEqual([{ kind: "upload-update", relPath: ".zshrc", localPath: ".zshrc", folderId: null, remoteId: "r1" }]);
         expect(out.skipped[0].uploadInstead).toBe(true);
@@ -517,14 +539,14 @@ describe("sync run with several pairs (end to end)", () => {
             writeFileSync(join(other, "b.txt"), "b");
             saveSyncConfig({
                 pairs: [
-                    { ...pair, id: "pa" },
-                    { ...pair, id: "pb", local: other, remoteFolderId: "fld_other" },
+                    { ...pair, id: "aaaaaaaaaaaa" },
+                    { ...pair, id: "bbbbbbbbbbbb", local: other, remoteFolderId: "fld_other" },
                 ],
             });
             fake.snapshotFailFolder = "fld_root";
             const r = await cli("sync", "run", "--json");
             const out = JSON.parse(r.stdout) as { pair: string; status: string; error?: string }[];
-            expect(out.map(p => [p.pair, p.status])).toEqual([["pa", "failed"], ["pb", "ok"]]);
+            expect(out.map(p => [p.pair, p.status])).toEqual([["aaaaaaaaaaaa", "failed"], ["bbbbbbbbbbbb", "ok"]]);
             expect(out[0].error).toContain("listing failed");
             expect(byName("b.txt")).toHaveLength(1);
             expect(r.code).not.toBe(0);

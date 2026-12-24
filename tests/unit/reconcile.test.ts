@@ -60,7 +60,8 @@ describe("reconcile - deletions", () => {
 
     it("remote deleted, local unchanged → delete-local", () => {
         const acts = run({ local: new Map([["a.txt", local()]]), state: state({ r1: rec() }) });
-        expect(acts).toEqual([{ kind: "delete-local", localPath: "a.txt", remoteId: "r1", relPath: "a.txt" }]);
+        // It names the file it means, so an edit made before it is applied is noticed.
+        expect(acts).toEqual([{ kind: "delete-local", localPath: "a.txt", remoteId: "r1", relPath: "a.txt", expectLocal: { size: local().size, mtimeMs: local().mtimeMs } }]);
     });
 
     it("remote deleted, local changed → upload-new", () => {

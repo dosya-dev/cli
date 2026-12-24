@@ -223,7 +223,8 @@ describe("a server rename onto an untracked local file never adopts it", () => {
         write("report.txt", "VICTIM edited, longer");
         write("draft.txt", "my draft, edited here");
         const res = await runCycle(client, pair, false);
-        expect(res.failures).toEqual([]);
+        // The edit of draft.txt went up. report.txt cannot, and the run says so.
+        expect(res.failures.map(f => [f.path, f.pending])).toEqual([["report.txt", true]]);
         expect(remoteBytes(id)).toBe("my draft, edited here");
         expect(read("report.txt")).toBe("VICTIM edited, longer");
     });
@@ -255,8 +256,10 @@ describe("a server rename onto an untracked local file never adopts it", () => {
         expect(occupied.keepRecords).toEqual(["r1"]);
         expect(occupied.notices.map(n => n.kind)).toEqual(["rename-target-occupied"]);
 
-        const same = reconcilePlan({ ...base, renamedOntoIdentical: new Set(["r1"]) });
-        expect(same.actions).toEqual([]);
+        const same = reconcilePlan({ ...base, sameBytes: id => id === "r1" });
+        expect([...same.matched]).toEqual([["r1", "b.txt"]]);
+        // The copy left at the old name is a file of its own, and goes up again.
+        expect(same.actions.map(a => [a.kind, "localPath" in a && a.localPath])).toEqual([["upload-new", "a.txt"]]);
         expect(same.keepRecords).toEqual([]);
         expect(same.notices).toEqual([]);
     });

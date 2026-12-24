@@ -1,24 +1,26 @@
 import { basename, join, relative, resolve, sep } from "path";
-import { readdirSync, statSync } from "fs";
-import { createClient, DosyaClient, isUploadSlotLimit, AuthError, MaintenanceError } from "../client";
+import { existsSync, readdirSync, statSync } from "fs";
+import { createClient, DosyaClient, isUploadSlotLimit, ApiError, AuthError, MaintenanceError } from "../client";
 import {
-    planBatches, uploadBatch, BATCH_FILE_MAX,
+    planBatches, uploadBatch, BatchOutcomeUnknownError, BATCH_FILE_MAX,
     type BatchFile, type BatchOutcome,
 } from "../batch-upload";
-import { requireAuth } from "../config";
+import { configDirWithin, requireAuth } from "../config";
 import { Resolver } from "../resolver";
 import { ProgressBar, BatchProgress, type FileProgress, type ProgressFactory } from "../progress";
 import { getLongTimeout } from "../runtime";
 import { Semaphore } from "../semaphore";
 import {
-    runResumableUpload, isCliTempName, SHA256_HEADER,
-    type ResumableInfo, type UploadedFile,
+    runResumableUpload, isCliTempName, identityChange, SHA256_HEADER, FileChangedDuringUploadError,
+    type ResumableInfo, type UploadedFile, type UploadDestination,
 } from "../multipart";
-import { hashBetweenIdentityChecks, changeSince, FileChangedAfterSendError, HASH_MISMATCH, hashMismatchError } from "../upload-guard";
+import { sendInOneRequest, ONE_REQUEST_MAX_BYTES } from "../one-request";
+import { hashBetweenIdentityChecks, readWhole, changeSince, FileChangedAfterSendError, HASH_MISMATCH, hashMismatchError } from "../upload-guard";
 import { printJson, fatal, fatalError, log, debug, targetFailureOutcome, exitCodeFor, printFailure, EXIT } from "../output";
-import { SyncRemote, buildRemotePaths } from "../sync/remote";
+import { SyncRemote, buildRemotePaths, isSha256 } from "../sync/remote";
 import type { RemoteFile } from "../sync/types";
 import { compareFile, indexRemote, pathKey } from "../compare";
+import { sha256File } from "../hash";
 import { checkUploadFile, checkBatchFitsQuota, type UploadLimits } from "@dosya-dev/shared";
 
 /** Listing every rejected path in a 5000-file tree is not a report, it is noise. */
@@ -89,6 +91,13 @@ function screenPaths(paths: string[], limits: UploadLimits): ScreenedPaths {
     return { accepted, rejected, acceptedBytes: total, sizes, quotaOver: fit.fits ? 0 : fit.over };
 }
 
+/** Name what is left out of an upload. On stderr, so --quiet shows it too. */
+function printLeftOut(lines: string[]): void {
+    for (const line of lines.slice(0, MAX_LISTED_REJECTIONS)) console.error(line);
+    const extra = lines.length - MAX_LISTED_REJECTIONS;
+    if (extra > 0) console.error(`  ...and ${extra} more`);
+}
+
 function humanBytes(bytes: number): string {
     const MB = 1_048_576, GB = 1_073_741_824;
     if (bytes >= GB) return `${(bytes / GB).toFixed(1)} GB`;
@@ -104,7 +113,9 @@ Flags:
   --workspace, -w <id>   Target workspace ID (required if no default set)
   --folder <id>          Target folder ID
   --recursive, -r        Upload a directory recursively (into a folder named
-                         after it, e.g. "Downloads")
+                         after it, e.g. "Downloads"). A .dosyaignore is not
+                         read: that is for 'dosya sync'. The CLI's own settings
+                         folder is left out.
   --contents             With --recursive: skip that folder and upload the
                          directory's contents directly into the target
   --parallel, -c <n>     Max concurrent uploads (default: 3, max: 16). Clamped
@@ -245,6 +256,43 @@ async function putWholeFile(
 const SLOT_WAIT_DELAYS = [500, 1500, 3000, 5000, 8000];
 
 /**
+ * Send a small file in one request, or return null when it has to go in two
+ * steps. The file is read once, so what is hashed is what is sent; the rest is
+ * guarded as in putWholeFile: a file that changed while it was read is not
+ * sent, and one that changed while it was sent is not a success.
+ */
+async function putInOneRequest(
+    client: DosyaClient,
+    filePath: string,
+    size: number,
+    dest: UploadDestination,
+    makeBar: (() => FileProgress) | undefined,
+): Promise<UploadedFile | null> {
+    const { before, after, bytes, sha256 } = await readWhole(filePath, size);
+    const whileRead = identityChange(before, after);
+    if (whileRead) throw new FileChangedDuringUploadError(filePath, whileRead);
+
+    // The request is handed over as a whole, so there is nothing to count on
+    // the way: the bar stands at 0% until the server has the file.
+    const bar = makeBar?.();
+    bar?.update(0);
+    try {
+        const stored = await sendInOneRequest({ client, dest, bytes, sha256, slotWaits: SLOT_WAIT_DELAYS });
+        const change = stored && changeSince(filePath, after);
+        if (change) throw new FileChangedAfterSendError(filePath, change);
+        if (stored) bar?.finish();
+        else bar?.clear();
+        return stored;
+    } catch (err) {
+        bar?.clear();
+        // Nothing was stored, and sending it again while it is written would
+        // not help.
+        if (err instanceof ApiError && err.status === 400 && err.message === HASH_MISMATCH) throw hashMismatchError(filePath);
+        throw err;
+    }
+}
+
+/**
  * Open an upload session, waiting rather than failing when the workspace's
  * concurrent-session ceiling is momentarily full.
  *
@@ -275,7 +323,7 @@ async function initWithSlotWait(
     }
 }
 
-async function uploadSingleFile(
+export async function uploadSingleFile(
     client: DosyaClient,
     filePath: string,
     workspaceId: string,
@@ -289,13 +337,16 @@ async function uploadSingleFile(
     const name = basename(filePath);
     const mime = file.type || "application/octet-stream";
 
-    // Open a session, or resume an interrupted one for this exact file. A
-    // saved session the server no longer has (it expired, or it describes
-    // another upload) is replaced by a fresh one rather than failing every
-    // run until someone deletes the resume file by hand.
+    // Send a small file in one request. For anything else open a session, or
+    // resume an interrupted one for this exact file. A saved session the
+    // server no longer has (it expired, or it describes another upload) is
+    // replaced by a fresh one rather than failing every run until someone
+    // deletes the resume file by hand.
     const dest = { workspace_id: workspaceId, folder_id: folderId, file_id: versionOfFileId ?? null, file_name: name };
+    const makeBar = progressFor ? () => progressFor(name, size) : undefined;
     const outcome = await runResumableUpload({
         client, filePath, size, dest,
+        oneRequest: size <= ONE_REQUEST_MAX_BYTES ? () => putInOneRequest(client, filePath, size, dest, makeBar) : undefined,
         init: () => initWithSlotWait(client, {
             workspace_id: workspaceId,
             file_name: name,
@@ -306,30 +357,49 @@ async function uploadSingleFile(
             ...(versionOfFileId ? { file_id: versionOfFileId } : {}),
         }, name),
         multipart: { concurrency: parallelParts },
-        makeBar: progressFor ? () => progressFor(name, size) : undefined,
+        makeBar,
     });
     if ("file" in outcome) return { ok: true, file: outcome.file };
-    const uploadUrl = outcome.uploadUrl;
 
-    // Small file - a single streamed PUT, retried by reopening the stream
-    const uploaded = await putWholeFile(
-        client, filePath, uploadUrl, size, name,
-        progressFor ? () => progressFor(name, size) : null,
-    );
+    // Not sent in one request and not large enough for parts - a single
+    // streamed PUT, retried by reopening the stream
+    const uploaded = await putWholeFile(client, filePath, outcome.uploadUrl, size, name, makeBar ?? null);
     return { ok: true, file: uploaded };
 }
 
 interface WalkResult {
     files: string[];
     skipped: string[];
+    /** Folders below the first one that could not be listed. */
+    unreadable: { path: string; error: Error }[];
+    /** The CLI's settings folders, which hold an API key. */
+    own: string[];
 }
 
-export function walkDir(dir: string, out: WalkResult = { files: [], skipped: [] }): WalkResult {
+/** Where the CLI's own settings lie below `dir`, or null. A folder that is named itself is uploaded as asked. */
+function ownFolderBelow(dir: string): string | null {
+    const at = configDirWithin(dir);
+    return at ? join(dir, at) : null;
+}
+
+/** Whether a folder holds the CLI's settings, and so an API key: ours, or another account's on the same disk. */
+function isOwnFolder(path: string, own: string | null): boolean {
+    if (own !== null && (process.platform === "win32" ? path.toLowerCase() === own.toLowerCase() : path === own)) return true;
+    return basename(path) === ".dosya" && existsSync(join(path, "config.json"));
+}
+
+export function walkDir(dir: string, out: WalkResult = { files: [], skipped: [], unreadable: [], own: [] }, own = ownFolderBelow(dir)): WalkResult {
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
         const fullPath = join(dir, entry.name);
         if (entry.isDirectory()) {
-            walkDir(fullPath, out);
+            if (isOwnFolder(fullPath, own)) { out.own.push(fullPath); continue; }
+            try {
+                walkDir(fullPath, out, own);
+            } catch (err) {
+                // One locked folder must not keep the rest of the tree back.
+                out.unreadable.push({ path: fullPath, error: err as Error });
+            }
         } else if (entry.isFile() && isCliTempName(entry.name)) {
             // The CLI's own resume state and unfinished downloads, not
             // content. Silent: listing it as "skipped" would only confuse.
@@ -423,9 +493,10 @@ export function resolveParallel(flags: Record<string, string>): number {
 /**
  * Clamp the requested concurrency to what the workspace will actually allow.
  *
- * `max_concurrent_uploads` bounds how many upload SESSIONS one member may hold
- * open, and `/api/upload/init` enforces it per file with a 400. Asking for more
- * than the ceiling does not go faster, it fails: `--parallel 16` against a
+ * `max_concurrent_uploads` bounds how many uploads one member may have open at
+ * once. `/api/upload/init` enforces it per file with a 400, and so does the
+ * request that sends a small file whole. Asking for more than the ceiling does
+ * not go faster, it fails: `--parallel 16` against a
  * workspace allowing 5 lost 7 of 20 files to "You have 5 uploads in progress"
  * and still exited reporting the other 13 as uploaded.
  *
@@ -527,15 +598,25 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     }
 
     // Recursive directory upload
-    const { files: allFiles, skipped } = walkDir(filePath);
+    const { files: allFiles, skipped, unreadable, own } = walkDir(filePath);
 
     if (skipped.length > 0 && !isJson) {
         log(`Skipping ${skipped.length} non-regular file(s) (symlinks, sockets, devices).`);
         for (const s of skipped) debug(`Skipped: ${s}`);
     }
 
+    for (const path of own) console.error(`Left out: ${path} (dosya's own settings, with your API key).`);
+
+    if (unreadable.length > 0) {
+        // --json takes a tree as a whole or not at all, as for refused files below.
+        if (isJson) throw unreadable[0].error;
+        printLeftOut(unreadable.map(u => `Could not read folder ${u.path}: ${u.error.message.replace(/, scandir '.*'$/s, "")}`));
+    }
+
     if (allFiles.length === 0) {
-        fatal("Directory is empty.");
+        fatal(unreadable.length > 0
+            ? `Nothing was uploaded: ${unreadable.length} folder(s) could not be read, and there are no files outside them.`
+            : "Directory is empty.");
     }
 
     // Screen against the workspace's rules before creating a single folder.
@@ -557,20 +638,30 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             printJson({ ok: false, error: "files_rejected", rejected: screened.rejected });
             process.exit(EXIT.USAGE);
         }
-        for (const r of screened.rejected.slice(0, MAX_LISTED_REJECTIONS)) {
-            log(`  skipped ${r.name}: ${r.reason}`);
-        }
-        const extra = screened.rejected.length - MAX_LISTED_REJECTIONS;
-        if (extra > 0) log(`  ...and ${extra} more`);
+        printLeftOut(screened.rejected.map(r => `Refused: ${r.name}: ${r.reason}`));
     }
     if (screened.accepted.length === 0) {
         fatal("Every file was refused by this workspace's upload rules.", EXIT.USAGE);
     }
-    if (screened.quotaOver > 0) {
+    if (screened.quotaOver > 0 && !isJson) {
         log(`Warning: this upload is about ${humanBytes(screened.quotaOver)} larger than the space left in this workspace. Some files may be refused.`);
     }
     allFiles.length = 0;
     allFiles.push(...screened.accepted);
+
+    /** True when files that should be on dosya never got as far as an upload. */
+    const incomplete = screened.rejected.length > 0 || unreadable.length > 0;
+    /** What did not come along, as the end of the summary line. */
+    function leftOut(): string {
+        const counts: [number, string][] = [
+            [screened.rejected.length, "refused by this workspace's upload rules"],
+            [unreadable.length, "folder(s) could not be read"],
+            [folderFailures, "folder(s) could not be created"],
+            [skipped.length, "link(s) or special file(s) left out"],
+            [own.length, "folder(s) with dosya's own settings left out"],
+        ];
+        return counts.filter(([n]) => n > 0).map(([n, what]) => `, ${n} ${what}`).join("");
+    }
 
     // By default the upload lands inside a folder named after the directory,
     // the way Finder or Drive would copy it. --contents restores the old
@@ -852,7 +943,8 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
         }
         if (allFiles.length === 0) {
             if (isJson) printJson({ uploaded: 0, failed: 0, skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), hash_pending_skipped: hashPendingSkipped.sort(), size_only_resent: 0, failures: [], files: [] });
-            else log("Done. Nothing new to upload.");
+            else log(`Done. Nothing new to upload${leftOut()}.`);
+            if (incomplete) process.exit(EXIT.ERROR);
             return;
         }
     }
@@ -884,7 +976,10 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             results.push(result);
             completed++;
         } catch (err) {
-            recordFailure(fp, (err as Error).message, err);
+            const message = (err as Error).message;
+            recordFailure(fp, maybeStored.has(fp)
+                ? `${message.replace(/\.$/, "")}. This file may already be stored: the answer to the first try was lost.`
+                : message, err);
         } finally {
             sem.release();
         }
@@ -902,11 +997,11 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
 
     // ── Route each file to the door that suits it ──
     //
-    // Small files go through /api/upload/batch, up to 200 per request: the
-    // single-file door costs two requests and ~14 sequential D1 statements per
-    // file, which is ~5 seconds of pure waiting whether the file is 20 KB or
-    // 5 MB (see batch-upload.ts for the measurement). Anything the batch door
-    // will not take keeps the door it has always used.
+    // Small files go through /api/upload/batch, up to 200 per request. One at a
+    // time, every file costs a request and a chain of D1 statements of its own,
+    // which is pure waiting whether the file is 20 KB or 5 MB (see
+    // batch-upload.ts for the measurement). Anything the batch door will not
+    // take keeps the door it has always used.
     const smallFiles: BatchFile[] = [];
     const largeFiles: string[] = [];
     // (destination folder, name) pairs already claimed by a batched file.
@@ -954,6 +1049,48 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
         completed++;
     }
 
+    /** Files of a batch without an answer that could not be looked up: see notYetStored. */
+    const maybeStored = new Set<string>();
+
+    /**
+     * The files of a batch without an answer that still have to be sent. One
+     * that dosya holds in the same place with the same content is recorded as
+     * uploaded, which it is.
+     */
+    async function notYetStored(pack: BatchFile[]): Promise<BatchFile[]> {
+        const place = (folder: string | null, name: string) => `${folder ?? ""}/${pathKey(name)}`;
+        let there: Map<string, { id: string; size_bytes: number; current_version: number; content_hash?: string | null }>;
+        try {
+            const snap = await new SyncRemote(client, workspaceId).snapshot(rootTargetId, { hashes: true });
+            if (snap.truncated) throw new Error("dosya returned an incomplete listing");
+            there = new Map(snap.files.map(f => [place(f.folder_id, f.name), f]));
+        } catch (err) {
+            // A key that may only upload cannot list files, and cannot replace
+            // one either: sent again, a file that is there is refused.
+            if (err instanceof AuthError && err.status === 403) {
+                for (const f of pack) maybeStored.add(f.path);
+                return pack;
+            }
+            for (const f of pack) {
+                recordFailure(f.path, "No answer arrived, so this file may already be stored. Run the same command with --skip-existing to finish.", err);
+            }
+            return [];
+        }
+        const rest: BatchFile[] = [];
+        for (const f of pack) {
+            const at = there.get(place(f.folderId, f.name));
+            const same = at && at.size_bytes === f.size && isSha256(at.content_hash)
+                && at.content_hash === await sha256File(f.path).catch(() => null);
+            if (!same) {
+                rest.push(f);
+                continue;
+            }
+            batchTicket?.(f.name, f.size).finish();
+            recordBatchOutcome({ file: f, ok: true, fileId: at.id, version: at.current_version });
+        }
+        return rest;
+    }
+
     // Batches are large requests; several in flight saturates an uplink well
     // before `--parallel` would, and the server does the same 200 R2 writes
     // either way. Bounded separately from the per-file limiter for that reason.
@@ -973,13 +1110,16 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
                 for (const f of pack) recordFailure(f.path, (err as Error).message, err);
                 return;
             }
+            // Everything was sent and no answer came: the files may be stored
+            // already, and sending them again would store each one twice.
+            const rest = err instanceof BatchOutcomeUnknownError ? await notYetStored(pack) : pack;
             // The batch door refused or could not be reached as a WHOLE - an
             // older API without the route, a proxy that will not pass the body,
             // a transport failure. That is not these files' fault, so they fall
             // back to the door that has always worked rather than being
             // reported as N failures.
             debug(`Batch of ${pack.length} failed (${(err as Error).message}); falling back to per-file uploads`);
-            await Promise.all(pack.map(f => uploadWithLimit(f.path)));
+            await Promise.all(rest.map(f => uploadWithLimit(f.path)));
         }
     })));
 
@@ -1003,9 +1143,10 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             ...(skipExisting ? { skipped: skippedFiles.length, skipped_files: skippedFiles.sort(), hash_pending_skipped: hashPendingSkipped.sort(), size_only_resent: sizeOnlyResends } : {}),
         });
     } else {
-        log(`Done. ${completed} uploaded, ${failed} failed${skipExisting ? `, ${skippedFiles.length} skipped` : ""}.`);
+        log(`Done. ${completed} uploaded, ${failed} failed${skipExisting ? `, ${skippedFiles.length} skipped` : ""}${leftOut()}.`);
     }
 
     // A partial upload must not look like success to a calling script
     if (outcome) process.exit(outcome.exitCode);
+    if (incomplete) process.exit(EXIT.ERROR);
 }

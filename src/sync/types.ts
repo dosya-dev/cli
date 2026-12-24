@@ -27,7 +27,11 @@ export interface SyncConfig {
     pairs: SyncPair[];
 }
 
-/** One file as of the last successful sync - the third input to the diff. */
+/**
+ * One file as of the last successful sync - the third input to the diff. It
+ * says that the local file and the server file held the same bytes; buildRecords
+ * in ./engine.ts is the only place that makes one, and names the rule for it.
+ */
 export interface SyncFileRecord {
     remoteId: string;
     remoteName: string;
@@ -39,6 +43,23 @@ export interface SyncFileRecord {
     localSize: number;
     localMtimeMs: number;
     syncedAt: number;
+    /**
+     * The two sizes are not the same, but the bytes are: the server has a
+     * wrong size on record for this file, and the checksums were compared.
+     */
+    sizesMayDiffer?: true;
+    /**
+     * SHA-256 of the bytes both sides held, once it is known: it tells an edit
+     * from a file that was only saved again. Absent in records of earlier
+     * versions, and where the server has no checksum.
+     */
+    sha256?: string;
+}
+
+/** A local file at one moment: enough to tell later whether it changed. */
+export interface LocalStamp {
+    size: number;
+    mtimeMs: number;
 }
 
 /**
@@ -56,8 +77,8 @@ export interface PermanentFailure {
 
 /**
  * A write to a sensitive local path that sync refused (see
- * ./sensitive-sync.ts), with the server file's identity at the time. While
- * the server file is unchanged the refusal is not reported again.
+ * ./sensitive-sync.ts), with the server file's identity at the time. It is
+ * reported once; later versions of the server file are only listed as skipped.
  */
 export interface SensitiveRefusal {
     /** The root-relative local path that was not written. */
@@ -67,13 +88,26 @@ export interface SensitiveRefusal {
     remoteSize: number;
     remoteVersion: number;
     refusedAt: number;
+    /** The local file at `path` was held back too, and reported. */
+    uploadHeld?: true;
+    /** Nothing is refused right now: kept so that the next version is not reported as new. */
+    settled?: true;
+    /** The local file when its edit was not sent. Saving the same bytes again is no newer edit. */
+    local?: LocalStamp & { sha256: string };
 }
 
 export interface SyncPairState {
     pairId: string;
     lastFullSyncAt: number;
     files: Record<string, SyncFileRecord>;   // keyed by remoteId
-    folders: Record<string, { remoteId: string }>;   // keyed by relPath
+    /** Records of files an ignore rule covers now, keyed by remoteId (see ./ignored-records.ts). */
+    ignored?: Record<string, SyncFileRecord>;
+    /**
+     * The folders of the listing, keyed by relPath; empty in state from
+     * earlier versions. `newSince` is set for a while on a folder that
+     * appeared after the pair's first run (see ./sensitive-renames.ts).
+     */
+    folders: Record<string, { remoteId: string; newSince?: number }>;
     permanentFailures: Record<string, PermanentFailure>;   // keyed by relPath
     /** Keyed by remoteId. Absent in state written before 2026-12-12. */
     sensitiveRefusals?: Record<string, SensitiveRefusal>;
@@ -131,9 +165,21 @@ export type SyncAction =
      * at `localPath`. If the file on disk no longer matches it when the
      * download runs, it is not the file the plan was made for: the executor
      * keeps it as a conflicted copy instead of writing over it.
+     *
+     * `neverCompared` (download-update only) is a file that was here before
+     * the pair saw it. Once the server's bytes are here, the two are compared,
+     * and a different one is kept as a conflicted copy.
+     *
+     * `afterMoves` (download-new only) marks a path that another local file
+     * still has and this run moves away: the download waits for the moves.
      */
-    | { kind: "download-new" | "download-update"; relPath: string; remoteId: string; localPath: string; size?: number; expectLocal?: { size: number; mtimeMs: number } }
-    | { kind: "delete-local"; localPath: string; remoteId: string; relPath: string }
+    | { kind: "download-new" | "download-update"; relPath: string; remoteId: string; localPath: string; size?: number; expectLocal?: LocalStamp; neverCompared?: true; afterMoves?: true }
+    /**
+     * `expectLocal` is the local file the planner decided to delete.
+     * Deletions run last, after every transfer: a file edited in between no
+     * longer matches it and is kept.
+     */
+    | { kind: "delete-local"; localPath: string; remoteId: string; relPath: string; expectLocal?: LocalStamp }
     | { kind: "delete-remote"; remoteId: string; relPath: string }
     | { kind: "move-local"; fromPath: string; toPath: string; remoteId: string }
     /**

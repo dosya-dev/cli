@@ -30,14 +30,14 @@ describe("sync config round-trip", () => {
         process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dosya-sync-cfg-"));
         const cfg: SyncConfig = {
             pairs: [{
-                id: "p1", local: "/a", remoteWorkspaceId: "ws_1", remoteFolderId: null,
+                id: pairId("/a", "ws_1:"), local: "/a", remoteWorkspaceId: "ws_1", remoteFolderId: null,
                 syncMode: "two-way", conflictStrategy: "last-write-wins", excludes: ["*.tmp"], pollIntervalMs: 15000,
             }],
         };
         saveSyncConfig(cfg);
         const loaded = loadSyncConfig();
         expect(loaded.pairs).toHaveLength(1);
-        expect(loaded.pairs[0].id).toBe("p1");
+        expect(loaded.pairs[0].id).toBe(pairId("/a", "ws_1:"));
         expect(loaded.pairs[0].excludes).toEqual(["*.tmp"]);
     });
 

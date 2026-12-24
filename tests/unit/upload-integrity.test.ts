@@ -218,6 +218,9 @@ beforeAll(() => {
             const p = url.pathname;
             seen.push({ method: req.method, path: p, headers: req.headers });
             if (p.endsWith("/upload-limits")) return Response.json({ ok: true });
+            // The small test file stands for a large one: this server does
+            // not take it in one request.
+            if (p === "/api/upload/file") return Response.json({ ok: false, error: "Upload session not found" }, { status: 404 });
             if (p === "/api/upload/init") {
                 if (slotRefusals > 0) {
                     slotRefusals--;
@@ -294,7 +297,7 @@ describe("dosya upload with a resume file whose session is gone", () => {
         multipart = false;
         const r = await upload();
         expect(r.exitCode).toBe(0);
-        const put = seen.find(s => s.method === "PUT" && /^\/api\/upload\/[^/]+$/.test(s.path))!;
+        const put = seen.find(s => s.method === "PUT" && /^\/api\/upload\/upl_[^/]+$/.test(s.path))!;
         expect(put.headers.get("x-dosya-sha256")).toBe(sha("a".repeat(SIZE)));
     });
 });

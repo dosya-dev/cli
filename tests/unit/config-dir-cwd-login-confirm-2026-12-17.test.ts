@@ -15,13 +15,17 @@
  *  - running from source, Bun loads cwd's .env; the CLI now says so when it
  *    sets a variable that steers credentials.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, realpathSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { runCli } from "../helpers";
 import { getConfigDir, configDirProblem, dotenvSteeringVars } from "../../src/config";
 import { loginBaseDecision } from "../../src/commands/auth";
+
+// Most cases start the real CLI, and on macOS each look into /home asks the
+// automounter; on a loaded machine either can pass the 5 s default.
+setDefaultTimeout(60_000);
 
 const KEY = "dos_VICTIMKEY1234567890abcd"; // gitleaks:allow - a made-up key for the test, never issued
 

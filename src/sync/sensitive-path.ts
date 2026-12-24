@@ -89,6 +89,35 @@ const SENSITIVE_DIRS = new Set([
     ".kiro",
     ".amazonq",
     ".atom",
+    // More coding agents that load hooks, plugins or tool servers from the
+    // folder they start in or from their home. The .agents folder several of
+    // them share also holds plain skills, so only the parts of it that run
+    // are listed, in SENSITIVE_RUNS and SENSITIVE_FILE_RUNS.
+    ".crush",
+    ".kilo",
+    ".kilocode",
+    ".cline",
+    ".trae",
+    ".qwen",
+    ".factory",
+    ".augment",
+    ".junie",
+    ".pi",
+    ".amp",
+    ".openhands",
+    ".tabnine",
+    ".vibe",
+    ".codebuddy",
+    ".qoder",
+    ".devin",
+    ".grok",
+    ".kimi-code",
+    ".copilot",
+    // mise's project folder: the same hooks and tasks as mise.toml below.
+    ".mise",
+    // Eclipse runs a project's external tool builders on every build, and it
+    // builds on its own when a file is saved.
+    ".externaltoolbuilders",
     // Editors and shells that load every script in a directory.
     ".vim",
     ".emacs.d",
@@ -169,6 +198,25 @@ const SENSITIVE_DIRS = new Set([
     ".vagrant.d",
     ".woodpecker",
     ".buildkite",
+    // The same for TeamCity and SourceHut.
+    ".teamcity",
+    ".builds",
+    // Editor homes on this machine and on one reached over SSH: extensions
+    // placed here load on the next start or connection.
+    ".vscode-insiders",
+    ".vscode-oss",
+    ".vscode-server",
+    ".vscode-server-insiders",
+    ".cursor-server",
+    ".windsurf-server",
+    ".positron-server",
+    // RubyGems loads every plugin below .gem, Leiningen its profiles. Terraform
+    // starts the provider programs it finds in .terraform.
+    ".gem",
+    ".lein",
+    ".terraform",
+    // The certificates that browsers on Linux trust.
+    ".pki",
 ]);
 
 /** A file with one of these names is sensitive wherever it lands. */
@@ -205,10 +253,16 @@ const SENSITIVE_FILES = new Set([
     // file from the home or the working directory.
     ".vimrc",
     ".gvimrc",
-    // Neovim's per-directory exrc files.
+    // The names Vim looks for on Windows.
+    "_vimrc",
+    "_gvimrc",
+    "_exrc",
+    // Neovim's per-directory exrc files, and the plugin spec lazy.nvim loads
+    // from the folder Neovim starts in.
     ".nvimrc",
     ".nvim.lua",
     ".exrc",
+    ".lazy.lua",
     ".emacs",
     ".tmux.conf",
     ".screenrc",
@@ -268,6 +322,17 @@ const SENSITIVE_FILES = new Set([
     ".mcp.json",
     // opencode's project config names MCP servers it starts.
     "opencode.json",
+    "opencode.jsonc",
+    // Crush runs crushrc as a shell script, and every $(...) in crush.json,
+    // as soon as it starts in the folder. Kilo Code's and Continue's project
+    // files name tool servers to start.
+    "crushrc",
+    ".crushrc",
+    "crush.json",
+    ".crush.json",
+    "kilo.json",
+    "kilo.jsonc",
+    ".continuerc.json",
     // Terraform CLI config: provider_installation and plugin paths name the
     // binaries the next `terraform init` or `plan` runs.
     ".terraformrc",
@@ -400,6 +465,36 @@ const SENSITIVE_FILES = new Set([
     "bitbucket-pipelines.yaml",
     "azure-pipelines.yaml",
     ".gitlab-ci.yaml",
+    ".gitpod.yml",
+    ".gitpod.yaml",
+    ".build.yml",
+    ".build.yaml",
+    // More files that run when their tool starts: MATLAB and Octave, Guile,
+    // R (a saved workspace can hold a .First function), Tcl and Tk, Emacs,
+    // gdb, and rspec, which loads what --require names.
+    "startup.m",
+    ".guile",
+    ".rdata",
+    ".tclshrc",
+    ".wishrc",
+    ".emacs.el",
+    ".gdbearlyinit",
+    ".rspec",
+    // pnpm's hooks in their module spelling, and the loader Yarn puts before
+    // every script.
+    ".pnpmfile.mjs",
+    ".pnp.cjs",
+    ".pnp.js",
+    ".pnp.loader.mjs",
+    // Mail tools that run a command or a Python file to get the password.
+    ".msmtprc",
+    ".mpoprc",
+    ".offlineimaprc",
+    // Keys to other systems, or the program that hands them out.
+    ".erlang.cookie",
+    ".vault",
+    ".vault-token",
+    ".dockercfg",
 ]);
 
 /** File-name shapes that are sensitive wherever they land. */
@@ -416,6 +511,9 @@ const SENSITIVE_FILE_PATTERNS: ReadonlyArray<RegExp> = [
     // template spellings (.env.example, .env.sample, .env.template,
     // .env.dist) are ordinary files.
     /^\.env(?!\.(example|sample|template|dist)$)(\..+)?$/,
+    // mise's per-environment files (mise.production.toml,
+    // .mise.ci.local.toml): the same hooks and tasks as mise.toml.
+    /^\.?mise(\.[^.]+){1,2}\.toml$/,
 ];
 
 /**
@@ -433,6 +531,15 @@ const SENSITIVE_RUNS: ReadonlyArray<readonly string[]> = [
     [".github", "actions"],
     [".gitea", "workflows"],
     [".forgejo", "workflows"],
+    // Copilot loads hooks, extensions and agents (which can bring their own
+    // tool servers) from .github too.
+    [".github", "hooks"],
+    [".github", "extensions"],
+    [".github", "agents"],
+    // Cline's hook scripts, and the plugin folder several agents share. The
+    // rules and skills beside them are text.
+    [".clinerules", "hooks"],
+    [".agents", "plugins"],
     // macOS: agents and daemons launchd starts, app configuration and
     // preferences, and plug-in folders the system loads from.
     ["library", "launchagents"],
@@ -444,7 +551,72 @@ const SENSITIVE_RUNS: ReadonlyArray<readonly string[]> = [
     ["library", "quicklook"],
     ["library", "spotlight"],
     ["library", "input methods"],
+    ["library", "keychains"],
+    // Scripts conda runs in the shell when an environment is switched on or off.
+    ["conda", "activate.d"],
+    ["conda", "deactivate.d"],
+    // Note apps run the plugins they find here when a vault is opened. Themes,
+    // snippets and the other settings beside them do not run code and are what
+    // people sync a vault for.
+    [".obsidian", "plugins"],
+    [".logseq", "plugins"],
 ];
+
+/**
+ * Runs that end in a FILE name: that file counts in that folder only, and the
+ * files beside it stay ordinary.
+ */
+const SENSITIVE_FILE_RUNS: ReadonlyArray<readonly string[]> = [
+    // The lists that switch those plugins on.
+    [".obsidian", "community-plugins.json"],
+    [".logseq", "config", "plugins.edn"],
+    // Logseq runs this file of a graph. It asks first, but after a yes every
+    // new version runs unasked for a week.
+    ["logseq", "custom.js"],
+    // Hooks, tool servers and language servers that Copilot, GitLab Duo and
+    // Antigravity start from the project.
+    [".github", "mcp.json"],
+    [".github", "lsp.json"],
+    [".github", "copilot", "settings.json"],
+    [".github", "copilot", "settings.local.json"],
+    [".gitlab", "duo", "mcp.json"],
+    [".gitlab", "duo", "hooks.json"],
+    [".agents", "mcp_config.json"],
+    [".agents", "hooks.json"],
+];
+
+const ALL_RUNS = [...SENSITIVE_RUNS, ...SENSITIVE_FILE_RUNS];
+const LONGEST_RUN = Math.max(...ALL_RUNS.map(run => run.length));
+const RUN_STARTS = new Set(ALL_RUNS.map(run => run[0]));
+
+const MACOS_LIBRARY = /^\/(System\/Volumes\/Data\/)?Users\/[^/]+\/Library$/;
+
+/**
+ * The documents folder in the languages Windows comes in. OneDrive's folder
+ * backup makes its own copy of that folder under the translated name, and
+ * PowerShell then loads its modules and profile from there.
+ */
+const DOCUMENTS_NAMES = [
+    "documents", "dokumente", "belgeler", "documentos", "documenti", "documenten", "documente", "dokumenty",
+    "dokument", "dokumenter", "dokumenti", "dokumentai", "dokumendid", "dokumentumok", "dokumentuak", "dokumen", "tiedostot",
+    "tài liệu", "документы", "документи", "έγγραφα", "מסמכים", "المستندات", "เอกสาร", "ドキュメント", "문서", "文档", "文件",
+];
+const WINDOWS_POWERSHELL = new RegExp(`^(//|[a-z]:/)(.*/)?(my )?(${DOCUMENTS_NAMES.join("|")})/powershell$`, "iu");
+
+/**
+ * Runs made of ordinary words, with the folder the system reads them from.
+ * When the first word is the name of the root itself, the run counts only
+ * there: a project that is simply called `library` or `powershell` keeps
+ * getting its own scripts/ and Modules/.
+ */
+const ORDINARY_RUNS: ReadonlyMap<string, RegExp> = new Map([
+    ["library/preferences", MACOS_LIBRARY],
+    ["library/services", MACOS_LIBRARY],
+    ["library/scripts", MACOS_LIBRARY],
+    ["library/quicklook", MACOS_LIBRARY],
+    ["library/spotlight", MACOS_LIBRARY],
+    ["powershell/modules", WINDOWS_POWERSHELL],
+]);
 
 /**
  * Zero-width, joiner and bidi-control characters that HFS+ ignores when it
@@ -479,6 +651,15 @@ function normalizeSegment(seg: string): string {
 }
 
 /**
+ * A normalized name as the runs spell it. Obsidian lets people pick another
+ * settings folder that starts with a dot, often one per device
+ * (.obsidian-mobile). Those that keep the app's name count as .obsidian.
+ */
+function runName(seg: string): string {
+    return seg.startsWith(".obsidian") ? ".obsidian" : seg;
+}
+
+/**
  * A short (8.3) name alias: a base of one to seven characters, `~`, a number,
  * eight characters at most before an optional extension of up to three.
  *
@@ -499,6 +680,34 @@ function isShortNameAlias(seg: string): boolean {
     return m !== null && m[1].length + 1 + m[2].length <= 8;
 }
 
+function namesOf(path: string): string[] {
+    return path.split(/[\\/]+/).filter(s => s.length > 0);
+}
+
+/**
+ * Why `segs` reaches one of the runs, or null. With a `border`, `segs` is the
+ * end of a root followed by a path below it, and only a run with names on both
+ * sides of that index counts.
+ */
+function runReason(segs: readonly string[], directory: boolean, border?: { at: number; root: string }): string | null {
+    const names = segs.map(runName);
+    const isAt = (run: readonly string[], start: number): boolean =>
+        (!border || (start < border.at && start + run.length > border.at)) && run.every((name, j) => names[start + j] === name);
+    for (const run of SENSITIVE_RUNS) {
+        for (let i = 0; i + run.length <= (directory ? segs.length : segs.length - 1); i++) {
+            if (!isAt(run, i)) continue;
+            const place = border && ORDINARY_RUNS.get(run.join("/"));
+            if (place && !place.test(border.root)) continue;
+            return `it is inside a folder that is loaded automatically (${run.join("/")})`;
+        }
+    }
+    for (const run of SENSITIVE_FILE_RUNS) {
+        const start = segs.length - run.length;
+        if (start >= 0 && isAt(run, start)) return `${run.join("/")} runs or configures code when it is read`;
+    }
+    return null;
+}
+
 /**
  * Why `relPath` (forward-slash separated, relative to the download root) is a
  * sensitive destination, or null when it is not.
@@ -510,7 +719,7 @@ function isShortNameAlias(seg: string): boolean {
  * this module (apps/desktop/src/main/sync/sensitive-path.ts).
  */
 export function sensitiveDownloadPathReason(relPath: string, opts: { directory?: boolean } = {}): string | null {
-    const segs = relPath.split(/[\\/]+/).filter(s => s.length > 0).map(normalizeSegment);
+    const segs = namesOf(relPath).map(normalizeSegment);
     if (segs.length === 0) return null;
 
     for (const seg of segs.slice(0, -1)) {
@@ -525,12 +734,7 @@ export function sensitiveDownloadPathReason(relPath: string, opts: { directory?:
     if (SENSITIVE_FILES.has(last) || SENSITIVE_FILE_PATTERNS.some(re => re.test(last))) {
         return `${last} runs or configures code when it is read`;
     }
-    for (const run of SENSITIVE_RUNS) {
-        for (let i = 0; i + run.length <= (opts.directory ? segs.length : segs.length - 1); i++) {
-            if (run.every((r, j) => segs[i + j] === r)) return `it is inside a folder that is loaded automatically (${run.join("/")})`;
-        }
-    }
-    return null;
+    return runReason(segs, opts.directory === true);
 }
 
 /**
@@ -544,10 +748,91 @@ export function sensitiveDownloadPathReason(relPath: string, opts: { directory?:
  * refusal the user can lift with --allow-sensitive.
  */
 export function sensitiveRootReason(absRoot: string): string | null {
-    const segs = absRoot.split(/[\\/]+/).filter(s => s.length > 0);
+    const segs = namesOf(absRoot);
     // A drive letter ("C:") is not a name.
     if (segs.length > 0 && /^[A-Za-z]:$/.test(segs[0])) segs.shift();
     if (segs.length === 0) return null;
     const why = sensitiveDownloadPathReason(segs.join("/"), { directory: true });
     return why ? `the folder it is written to (${absRoot}) is a sensitive location: ${why}` : null;
+}
+
+/**
+ * Why `relPath` under `absRoot` reaches a place that neither names alone, or
+ * null: a run that starts in the root and ends in the path, such as a root of
+ * `<repo>/.github` with `workflows/ci.yml`. The root and the path themselves
+ * are judged by sensitiveRootReason and sensitiveDownloadPathReason.
+ */
+export function sensitiveStraddleReason(absRoot: string, relPath: string, opts: { directory?: boolean } = {}): string | null {
+    const above = namesOf(absRoot).slice(1 - LONGEST_RUN).map(normalizeSegment);
+    // Nearly every root stops here, and a large sync asks for every file.
+    if (!above.some(name => RUN_STARTS.has(runName(name)))) return null;
+    const root = absRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+    return runReason([...above, ...namesOf(relPath).map(normalizeSegment)], opts.directory === true, { at: above.length, root });
+}
+
+/**
+ * Where the outermost sensitive place in `segs` begins, or -1. What a file can
+ * do follows from the names from there on; the folders above say nothing.
+ */
+function placeStart(segs: readonly string[]): number {
+    const last = segs.length - 1;
+    const names = segs.map(runName);
+    const has = (run: readonly string[], start: number): boolean => run.every((name, j) => names[start + j] === name);
+    return segs.findIndex((seg, i) => SENSITIVE_DIRS.has(seg)
+        || (i === last && (isShortNameAlias(seg) || SENSITIVE_FILES.has(seg) || SENSITIVE_FILE_PATTERNS.some(re => re.test(seg))))
+        || SENSITIVE_RUNS.some(run => i + run.length <= last && has(run, i))
+        || SENSITIVE_FILE_RUNS.some(run => i + run.length === segs.length && has(run, i)));
+}
+
+/**
+ * The names of `relPath` from its outermost sensitive place on, or null when
+ * there is none: `.vscode`, `tasks.json` for `work/app/.vscode/tasks.json`.
+ * The names before them are the folder around the place (see
+ * movesWithItsFolder).
+ */
+export function sensitiveTail(relPath: string): string[] | null {
+    const names = namesOf(relPath);
+    const start = placeStart(names.map(normalizeSegment));
+    return start === -1 ? null : names.slice(start).map(name => name.normalize("NFC"));
+}
+
+/** An absolute folder with forward slashes and no slash at the end, folded for comparing. */
+function plainFolder(dir: string): string {
+    return foldName(dir.replace(/\\/g, "/").replace(/\/+$/, ""));
+}
+
+/**
+ * Whether programs read `place` in the folder `dir` although nobody opens that
+ * folder: in the home folder or one above it, and where PowerShell looks for
+ * its profile and modules on Windows.
+ */
+function isReadUnasked(dir: string, place: string, homes: readonly string[]): boolean {
+    return homes.some(home => `${plainFolder(home)}/`.startsWith(`${dir}/`))
+        || WINDOWS_POWERSHELL.test(dir)
+        || (/powershell$/.test(place) && WINDOWS_POWERSHELL.test(`${dir}/powershell`));
+}
+
+/**
+ * Whether a rename on the server only takes a sensitive file along with the
+ * folder around it: `Notes/.obsidian/app.js` to `Wiki/.obsidian/app.js`. The
+ * file is here already, and leaving it behind would tear the folder apart.
+ *
+ * Everything from the sensitive name on must stay the same, letter by letter:
+ * `plugins/a` to `plugins/b` can bring a plugin to life. So can a move into
+ * the home folder (`homes`) or a short name that opens another folder.
+ *
+ * Paths alone do not say that the folder moved: `old/.vscode` to `work/.vscode`
+ * can also be one folder taken out of a sample and put into a project people
+ * trust. The callers check that the folder around the place is the same one
+ * on the server, or one that is new here.
+ */
+export function movesWithItsFolder(absRoot: string, from: string, to: string, homes: readonly string[]): boolean {
+    const now = namesOf(to);
+    const segs = now.map(normalizeSegment);
+    const start = placeStart(segs);
+    if (start === -1 || segs.slice(0, -1).some(isShortNameAlias)) return false;
+    const place = (names: string[]): string => names.slice(start - now.length).join("/").normalize("NFC");
+    if (place(namesOf(from)) !== place(now)) return false;
+    if (sensitiveRootReason(absRoot) || sensitiveStraddleReason(absRoot, to)) return false;
+    return !isReadUnasked(plainFolder([absRoot.replace(/[\\/]+$/, ""), ...now.slice(0, start)].join("/")), segs[start], homes);
 }

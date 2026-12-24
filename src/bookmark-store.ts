@@ -1,7 +1,7 @@
 import { randomInt } from "crypto";
 import { join } from "path";
 import { readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync, existsSync, openSync, closeSync, statSync } from "fs";
-import { getConfigDir } from "./config";
+import { getConfigDir, isConfigDirSafe } from "./config";
 import { debug } from "./output";
 
 /**
@@ -18,6 +18,9 @@ import { debug } from "./output";
  * owner-only next to the config. It is only reused for the same API origin
  * and only while recent: an old bookmark is merely useless, never wrong, but
  * there is no point sending one minutes after any write it could cover.
+ *
+ * In a config dir inside the project the command runs from (configDirProblem)
+ * nothing is read or saved: each run then starts without a bookmark.
  */
 
 /** How long a saved bookmark is worth sending. */
@@ -82,6 +85,7 @@ function acquireLock(lockPath: string): number | null {
 }
 
 export function loadBookmark(apiBase: string, now = Date.now()): string | null {
+    if (!isConfigDirSafe()) return null;
     try {
         const s = JSON.parse(readFileSync(bookmarkStorePath(), "utf8")) as Partial<Stored>;
         if (s.api_base !== apiBase) return null;
@@ -104,7 +108,7 @@ export function loadBookmark(apiBase: string, now = Date.now()): string | null {
  * sees half a file. Returns whether it wrote.
  */
 export function saveBookmark(apiBase: string, bookmark: string, now = Date.now()): boolean {
-    if (!isWellFormedBookmark(bookmark)) return false;
+    if (!isWellFormedBookmark(bookmark) || !isConfigDirSafe()) return false;
     const target = bookmarkStorePath();
     const tmp = `${target}.${process.pid}${randomInt(1_000_000_000)}.tmp`; // random + "wx": no planted link is written through
     const lockPath = `${target}.lock`;

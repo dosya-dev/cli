@@ -1,11 +1,22 @@
 import { randomInt } from "crypto";
 import { join } from "path";
 import { mkdirSync, existsSync, writeFileSync, renameSync, unlinkSync, readFileSync } from "fs";
+import { getConfigDir, assertSafeConfigDir, mayReadConfigDir } from "../config";
 import { syncStateDir } from "./config";
 import type { SyncPairState } from "./types";
 
+/**
+ * A file of one pair in the state folder. Ids are checked when the config is
+ * loaded (loadSyncConfig); this makes sure that whatever else hands one in,
+ * it can only name a file in that folder.
+ */
+function pairFile(pairId: string, suffix: string): string {
+    if (!/^[A-Za-z0-9_-]+$/.test(pairId)) throw new Error(`not a sync pair id: ${JSON.stringify(pairId)}`);
+    return join(syncStateDir(), `${pairId}${suffix}`);
+}
+
 function statePath(pairId: string): string {
-    return join(syncStateDir(), `${pairId}.json`);
+    return pairFile(pairId, ".json");
 }
 
 /**
@@ -15,7 +26,7 @@ function statePath(pairId: string): string {
  * read that as a fresh pair, which is the very thing the refusal prevents.
  */
 function damagedMarkerPath(pairId: string): string {
-    return join(syncStateDir(), `${pairId}.damaged`);
+    return pairFile(pairId, ".damaged");
 }
 
 /**
@@ -57,6 +68,8 @@ function looksLikeState(v: unknown): v is Partial<SyncPairState> {
 export function loadState(pairId: string): SyncPairState {
     const path = statePath(pairId);
     const marker = damagedMarkerPath(pairId);
+    const never: SyncPairState = { pairId, lastFullSyncAt: 0, files: {}, folders: {}, permanentFailures: {} };
+    if (!mayReadConfigDir(getConfigDir())) return never;
     if (existsSync(marker)) {
         let backup: string | null = null;
         try { backup = readFileSync(marker, "utf8").trim() || null; } catch { /* the message just names no file */ }
@@ -67,9 +80,7 @@ export function loadState(pairId: string): SyncPairState {
     try {
         text = readFileSync(path, "utf8");
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-            return { pairId, lastFullSyncAt: 0, files: {}, folders: {}, permanentFailures: {} };
-        }
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return never;
         // Unreadable but present (permissions, I/O error): not damaged, so
         // nothing is moved, but the pair still must not run without it.
         throw new SyncStateDamagedError(pairId, null, `cannot read ${path}: ${(err as Error).message}`);
@@ -96,6 +107,7 @@ export function loadState(pairId: string): SyncPairState {
         pairId,
         lastFullSyncAt: s.lastFullSyncAt ?? 0,
         files: s.files ?? {},
+        ...(s.ignored ? { ignored: s.ignored } : {}),
         folders: s.folders ?? {},
         permanentFailures: s.permanentFailures ?? {},
         sensitiveRefusals: s.sensitiveRefusals ?? {},
@@ -103,9 +115,10 @@ export function loadState(pairId: string): SyncPairState {
 }
 
 export function saveState(state: SyncPairState): void {
+    assertSafeConfigDir(getConfigDir());
+    const target = statePath(state.pairId);
     const dir = syncStateDir();
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const target = statePath(state.pairId);
     const tmp = `${target}.${process.pid}${randomInt(1_000_000_000)}.tmp`; // random + "wx": no planted link is written through
     try {
         writeFileSync(tmp, JSON.stringify(state), { mode: 0o600, flag: "wx" });
@@ -121,6 +134,8 @@ export function saveState(state: SyncPairState): void {
  * damaged state (`.corrupt-<time>`) is left for the user.
  */
 export function removeState(pairId: string): void {
-    try { unlinkSync(statePath(pairId)); } catch { /* already gone */ }
-    try { unlinkSync(damagedMarkerPath(pairId)); } catch { /* none */ }
+    assertSafeConfigDir(getConfigDir());
+    for (const path of [statePath(pairId), damagedMarkerPath(pairId)]) {
+        try { unlinkSync(path); } catch { /* already gone */ }
+    }
 }

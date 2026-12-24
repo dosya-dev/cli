@@ -17,6 +17,17 @@ describe("resolveRoleFlag", () => {
         expect(resolveRoleFlag("role_c1", roles)).toBe("role_c1");
     });
 
+    it("spells a built-in name as the server knows it, whatever its case", () => {
+        for (const name of ["admin", "ADMIN", "Admin", " admin "]) expect(resolveRoleFlag(name, roles)).toBe("Admin");
+        expect(resolveRoleFlag("member", roles)).toBe("Member");
+        expect(resolveRoleFlag("viewer", roles)).toBe("Viewer");
+    });
+
+    it("takes a built-in role it does not know yet by its id", () => {
+        const editor: RoleRow = { id: "role_editor", name: "editor", is_builtin: true, is_custom: false, permissions: {} };
+        expect(resolveRoleFlag("Editor", [...roles, editor])).toBe("role_editor");
+    });
+
     it("resolves a custom role's NAME to its id, case-insensitively", () => {
         expect(resolveRoleFlag("ops lead", roles)).toBe("role_c1");
         expect(resolveRoleFlag("OPS LEAD", roles)).toBe("role_c1");

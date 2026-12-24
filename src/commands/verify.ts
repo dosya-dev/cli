@@ -10,10 +10,12 @@ import { statSync } from "fs";
 import { createClient } from "../client";
 import { requireAuth } from "../config";
 import { printJson, fatal, fatalError, log, progress, progressEnd, EXIT } from "../output";
-import { Resolver } from "../resolver";
-import { loadSyncConfig, pairExcludes } from "../sync/config";
-import { scanLocal } from "../sync/scan";
+import { sha256File } from "../hash";
+import { existingFolder, Resolver } from "../resolver";
+import { loadSyncConfig, pairExcludes, pairsForAdvice } from "../sync/config";
+import { scanLocal, type ScanResult, type SkippedPath } from "../sync/scan";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
+import { lockedPaths } from "../sync/locked-folders";
 import { compareFile, compareTrees, indexRemote, pathKey, type CompareResult, type LocalFile } from "../compare";
 import type { RemoteFile } from "../sync/types";
 
@@ -33,7 +35,8 @@ Flags:
   --size-only-ok      Accept files dosya has not hashed yet when their size
                       matches (exit 0 instead of 6). Not proof: a different
                       file of the same size passes
-  --strict            Also fail on files that exist only on dosya
+  --strict            Also fail on files that exist only on dosya, and on
+                      symlinks and special files, which are never followed
   --hash-wait <secs>  When dosya is still hashing files that just landed,
                       wait up to this long for it before reporting
                       (default 120, 0 = do not wait)
@@ -48,13 +51,25 @@ Results:
   different      size or SHA-256 differs
   missing        not on dosya at this path
   only on dosya  on dosya but not in the local folder (fine for push-safe)
+  not checked    could not be read, over 100 GB, nested too deep, a symlink
+                 or special file, or (for a pair added with
+                 --one-file-system) on another filesystem. Each is listed
+                 with its reason
+  ignored        left out by an ignore rule: .git, .DS_Store, Thumbs.db,
+                 unfinished transfers, a pair's excludes (with --pair, on
+                 both sides), and a .dosyaignore in the folder
 
 Exit codes:
-  0 every local file is identical
+  0 every local file is identical (symlinks, special files and ignored
+    names are listed, not checked)
   6 files are missing, different, or only matched by size (dosya has no
-    hash for them, or is still hashing them after --hash-wait), or a local
-    folder could not be read (with --strict: also files only on dosya)
+    hash for them, or is still hashing them after --hash-wait), or could
+    not be checked (with --strict: also files only on dosya, symlinks and
+    special files)
   1 the check could not run (for example, an incomplete listing)
+
+Before you delete the local folder, look at what is listed as not checked or
+ignored: verify does not know whether that is on dosya.
 
 Note: 'dosya upload -r ./photos' puts the files in a folder named "photos".
 Point verify at that folder: dosya verify ./photos ws_abc123:photos
@@ -107,6 +122,50 @@ export function verifyExitCode(s: VerifySummary, strict: boolean, acceptSizeOnly
     if (!acceptSizeOnly && s.size_only > 0) return EXIT.PARTIAL;
     if (strict && s.only_on_dosya > 0) return EXIT.PARTIAL;
     return EXIT.OK;
+}
+
+/** A local path verify did not compare with dosya, and why. */
+export interface UncheckedPath {
+    path: string;
+    reason: SkippedPath["reason"] | "unreadable" | "locked" | "unsafe-name";
+}
+
+const REASON_TEXT: Record<UncheckedPath["reason"], string> = {
+    "unreadable": "could not be read",
+    "too-deep": "folder nested too deep",
+    "too-large": "file over 100 GB",
+    "other-filesystem": "on another filesystem",
+    "in-icloud": "only in iCloud, open it to put it on this disk",
+    "not-regular": "symlink or special file, not followed",
+    "locked": "locked on dosya",
+    "unsafe-name": "its name cannot be saved on a disk",
+};
+
+/**
+ * Everything the scan left out, split by what it means for the backup.
+ * `unproven` may hold files dosya does not have, so it fails the check.
+ * `harmless` never held content of its own (a link, a socket), or is on a
+ * disk the pair was told to leave alone. A reason that is new to the scan
+ * counts as unproven.
+ */
+export function uncheckedPaths(
+    scan: Pick<ScanResult, "skipped" | "unreadable">,
+    opts: { strict: boolean; oneFileSystem?: boolean },
+): { unproven: UncheckedPath[]; harmless: UncheckedPath[] } {
+    const all: UncheckedPath[] = [
+        // "" is the verified folder itself.
+        ...scan.unreadable.map(path => ({ path: path || ".", reason: "unreadable" as const })),
+        ...scan.skipped,
+    ];
+    const isHarmless = (u: UncheckedPath) =>
+        (u.reason === "not-regular" && !opts.strict) || (u.reason === "other-filesystem" && opts.oneFileSystem === true);
+    return { unproven: all.filter(u => !isHarmless(u)), harmless: all.filter(isHarmless) };
+}
+
+/** The names behind a list of ignored paths, for one line of text. */
+function ignoredNames(paths: string[]): string {
+    const names = [...new Set(paths.map(p => p.split("/").pop()!))];
+    return names.slice(0, 5).join(", ") + (names.length > 5 ? ", ..." : "");
 }
 
 /** Default for --hash-wait, in seconds. */
@@ -188,10 +247,13 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
     const { apiKey, apiBase, config } = await requireAuth(flags.key);
     const client = createClient(apiBase, apiKey);
 
+    const resolver = new Resolver(client);
+
     let localRoot: string;
     let workspaceId: string;
     let remoteFolderId: string | null;
     let excludes: string[] = [];
+    let oneFileSystem: boolean | undefined;
     let label: string;
 
     try {
@@ -202,6 +264,7 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
             workspaceId = pair.remoteWorkspaceId;
             remoteFolderId = pair.remoteFolderId;
             excludes = pair.excludes;
+            oneFileSystem = pair.oneFileSystem;
             label = `pair ${pair.id}`;
         } else {
             const [localArg, remoteRef] = args;
@@ -209,11 +272,11 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
                 fatal("Usage: dosya verify <local-dir> <ws_id:remote/path>  (or --pair <id>)", EXIT.USAGE);
             }
             localRoot = resolvePath(localArg);
-            const resolved = await new Resolver(client).resolve(remoteRef, {
+            const resolved = await existingFolder(client, await resolver.resolve(remoteRef, {
                 workspace: flags.workspace,
                 defaultWorkspace: config?.default_workspace,
                 expect: "folder",
-            });
+            }));
             workspaceId = resolved.workspaceId;
             remoteFolderId = resolved.id || null;
             label = remoteRef;
@@ -223,31 +286,64 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
         if (!st || !st.isDirectory()) fatal(`Not a directory: ${localRoot}`, EXIT.USAGE);
 
         progress("Reading the local folder...");
-        const scan = await scanLocal(localRoot, pairExcludes({ local: localRoot, excludes }));
+        const isExcluded = pairExcludes({ local: localRoot, excludes });
+        const ignored: string[] = [];
+        const scan = await scanLocal(localRoot, (relPath, isFolder) => {
+            const hit = isExcluded(relPath, isFolder);
+            if (hit) ignored.push(relPath);
+            return hit;
+        }, { oneFileSystem });
         const locals: LocalFile[] = [];
         for (const [relPath, e] of scan.entries) {
             if (!e.isDir) locals.push({ relPath, absPath: join(localRoot, relPath), size: e.size });
         }
 
         const syncRemote = new SyncRemote(client, workspaceId);
+        /** What the listing cannot show: locked folders, and names no path can be made of. */
+        const unseen = new Map<string, UncheckedPath>();
         const listRemote = async () => {
             const snap = await syncRemote.snapshot(remoteFolderId, { hashes: !sizeOnly });
             if (snap.truncated) {
                 progressEnd();
                 fatal("dosya returned an incomplete listing, so the result would not be reliable. Try again in a minute.", EXIT.ERROR);
             }
-            return indexRemote(buildRemotePaths(snap.files, snap.folders, remoteFolderId).values());
+            for (const path of await lockedPaths(resolver, workspaceId, snap.withheld, remoteFolderId)) {
+                if (path === "") {
+                    progressEnd();
+                    fatal("This folder is locked on dosya, so nothing in it can be checked. Remove the lock, then run verify again.", EXIT.ERROR);
+                }
+                if (!isExcluded(path, true)) unseen.set(pathKey(path), { path, reason: "locked" });
+            }
+            return indexRemote(buildRemotePaths(snap.files, snap.folders, remoteFolderId, path => unseen.set(pathKey(path), { path, reason: "unsafe-name" })).values());
         };
         progress("Reading the listing from dosya...");
         const remote = await listRemote();
 
+        // One file that cannot be opened must not end the check of all the
+        // others, and must not pass as checked either.
+        const unopened = new Set<string>();
+        const hashFn = async (absPath: string) => {
+            try {
+                return await sha256File(absPath);
+            } catch {
+                unopened.add(absPath);
+                return "";
+            }
+        };
         let checked = 0;
         const compared = await compareTrees(locals, remote, {
             sizeOnly,
             concurrency,
+            hashFn,
             onFile: () => { checked++; progress(`Checking files ${checked}/${locals.length}...`); },
         });
-        const extra = compared.extra;
+        // What a pair leaves out, it leaves out on both sides. Without --pair
+        // it is named: people run that form before they delete the folder.
+        const extra = flags.pair === undefined ? compared.extra : compared.extra.filter(e => {
+            if (!isExcluded(e.relPath)) return true;
+            if (!ignored.includes(e.relPath)) ignored.push(e.relPath);
+            return false;
+        });
         let results = compared.results;
         let hashWaitedMs = 0;
         // Files that just landed: give dosya a bounded time to hash them.
@@ -256,6 +352,7 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
             const settled = await settlePendingHashes(results, new Map(locals.map(l => [pathKey(l.relPath), l])), {
                 budgetMs: hashWaitSeconds * 1000,
                 relist: listRemote,
+                hashFn,
                 onWait: (n, waited) => progress(`dosya is still hashing ${n} file(s) that just landed; waiting (${Math.round(waited / 1000)}s of up to ${hashWaitSeconds}s)...`),
             });
             results = settled.results;
@@ -263,10 +360,30 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
         }
         progressEnd();
 
+        for (const l of locals) if (unopened.has(l.absPath)) scan.unreadable.push(l.relPath);
+        // A file here that lies where the listing shows nothing is not missing
+        // on dosya: nobody can tell. The folder is then no longer harmless.
+        const unproved = new Set<UncheckedPath>();
+        const hiddenBy = (relPath: string): UncheckedPath | undefined => {
+            for (let p = relPath; p !== ""; p = p.slice(0, Math.max(0, p.lastIndexOf("/")))) {
+                const u = unseen.get(pathKey(p));
+                if (u) return u;
+            }
+            return undefined;
+        };
+        results = results.filter(r => {
+            const u = r.verdict === "missing" ? hiddenBy(r.relPath) : undefined;
+            if (u) unproved.add(u);
+            return !u && !unopened.has(join(localRoot, r.relPath));
+        });
+        const localIncomplete = scan.incomplete || unopened.size > 0;
+
         const summary = summarize(results, extra);
-        // A local folder that could not be read means files went unchecked.
+        // What went unchecked can hide a missing file, so it is no success.
+        const { unproven, harmless } = uncheckedPaths(scan, { strict, oneFileSystem });
+        for (const u of unseen.values()) (strict || unproved.has(u) ? unproven : harmless).push(u);
         const verdict = verifyExitCode(summary, strict, acceptSizeOnly);
-        const code = verdict === EXIT.OK && scan.incomplete ? EXIT.PARTIAL : verdict;
+        const code = verdict === EXIT.OK && (localIncomplete || unproven.length > 0) ? EXIT.PARTIAL : verdict;
         const problems = results.filter(r => r.verdict === "missing" || r.verdict === "different");
 
         if (isJson) {
@@ -274,11 +391,15 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
                 ok: code === EXIT.OK,
                 target: label,
                 local: localRoot,
-                checked: locals.length,
+                checked: results.length,
                 // A folder that could not be read means some local files were
                 // not checked at all; say so rather than imply full coverage.
-                local_incomplete: scan.incomplete,
+                local_incomplete: localIncomplete,
                 summary,
+                // Every local path that was not compared, and why. `ignored`
+                // are the ones an ignore rule left out.
+                skipped: [...unproven, ...harmless].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+                ignored: ignored.sort(),
                 missing: problems.filter(r => r.verdict === "missing").map(r => r.relPath),
                 different: problems.filter(r => r.verdict === "different").map(r => ({
                     path: r.relPath, local_size: r.localSize, remote_size: r.remoteSize,
@@ -294,7 +415,7 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
                 only_on_dosya: extra.map(e => e.relPath),
             });
         } else {
-            log(`Checked ${locals.length} file(s) in ${localRoot} against ${label}`);
+            log(`Checked ${results.length} file(s) in ${localRoot} against ${label}`);
             log(`  ${summary.identical} identical${sizeOnly ? "" : " (SHA-256)"}`);
             if (sizeOnly) {
                 if (summary.size_only > 0) log(`  ${summary.size_only} same size`);
@@ -306,14 +427,24 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
             log(`  ${summary.different} different`);
             log(`  ${summary.missing} missing on dosya`);
             if (summary.only_on_dosya > 0) log(`  ${summary.only_on_dosya} only on dosya`);
-            if (scan.incomplete) console.error("warning: some local folders could not be read, so their files were not checked.");
-            const show = (title: string, rows: string[]) => {
+            if (unproven.length + harmless.length > 0) log(`  ${unproven.length + harmless.length} not checked`);
+            if (ignored.length > 0) log(`  ${ignored.length} ignored (${ignoredNames(ignored.sort())})`);
+            const show = (title: string, rows: string[], print: (line: string) => void = console.error) => {
                 if (rows.length === 0) return;
-                console.error(title);
-                for (const r of rows.slice(0, LIST_LIMIT)) console.error(`  ${r}`);
-                if (rows.length > LIST_LIMIT) console.error(`  ...and ${rows.length - LIST_LIMIT} more (use --json for the full list)`);
+                print(title);
+                for (const r of rows.slice(0, LIST_LIMIT)) print(`  ${r}`);
+                if (rows.length > LIST_LIMIT) print(`  ...and ${rows.length - LIST_LIMIT} more (use --json for the full list)`);
             };
             show("Missing on dosya:", problems.filter(r => r.verdict === "missing").map(r => r.relPath));
+            if (flags.pair === undefined) {
+                const missing = problems.filter(r => r.verdict === "missing");
+                for (const p of pairsForAdvice()) {
+                    if (p.local !== localRoot || p.remoteWorkspaceId !== workspaceId || (p.remoteFolderId || null) !== remoteFolderId) continue;
+                    const leftOut = pairExcludes(p);
+                    const n = missing.filter(r => leftOut(r.relPath)).length;
+                    if (n > 0) console.error(`${n} of the missing files ${n === 1 ? "is" : "are"} left out by the exclude rules of your sync pair ${p.id}. To check this folder the way sync does, run: dosya verify --pair ${p.id}`);
+                }
+            }
             show("Different:", problems.filter(r => r.verdict === "different").map(r =>
                 r.remoteSize !== r.localSize ? `${r.relPath} (local ${r.localSize} bytes, dosya ${r.remoteSize} bytes)` : `${r.relPath} (same size, different SHA-256)`));
             if (!acceptSizeOnly) {
@@ -324,6 +455,10 @@ export async function verify(args: string[], flags: Record<string, string>): Pro
                     results.filter(r => r.verdict === "size-match" && !r.hashPending).map(r => r.relPath));
             }
             if (strict) show("Only on dosya:", extra.map(e => e.relPath));
+            const row = (u: UncheckedPath) => `${u.path} (${REASON_TEXT[u.reason]})`;
+            show("Not checked, so they may not be on dosya:", unproven.map(row));
+            // No reason to fail, so routine output that --quiet leaves out.
+            show("Not checked:", harmless.map(row), log);
         }
 
         if (code !== EXIT.OK) process.exit(code);

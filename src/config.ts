@@ -1,9 +1,11 @@
 import { randomInt } from "crypto";
 import { homedir, userInfo } from "os";
 import { join, isAbsolute, relative, resolve, dirname, basename, sep } from "path";
-import { mkdirSync, existsSync, chmodSync, unlinkSync, renameSync, writeFileSync, statSync, readFileSync, realpathSync } from "fs";
+import { spawnSync } from "child_process";
+import { mkdirSync, existsSync, chmodSync, unlinkSync, renameSync, writeFileSync, statSync, lstatSync, readFileSync, readdirSync, realpathSync } from "fs";
 import { EXIT, fatal, warn } from "./output";
 import { isCompiledBinary } from "./runtime";
+import { readText } from "./text-file";
 
 export interface DosyaConfig {
     api_key: string;
@@ -80,12 +82,89 @@ function canonical(p: string): string {
     }
 }
 
-/** True when `child` is strictly inside `parent` (both absolute). */
+/** True when `child` is strictly inside `parent` (both canonical). */
 function isInside(child: string, parent: string): boolean {
-    const rel = relative(canonical(parent), canonical(child));
+    const rel = relative(parent, child);
     // A segment test, not a prefix test: "..config/dosya" is a folder named
     // "..config" INSIDE parent, not a step up out of it.
     return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+}
+
+/**
+ * True when `path` lies in `dir` (canonical), or is it, as it resolves or as
+ * it is named: a path that goes through `dir` and then leaves it by a link
+ * counts too.
+ */
+function goesThrough(path: string, dir: string): boolean {
+    for (let p = resolve(path); dirname(p) !== p; p = dirname(p)) {
+        const real = canonical(p);
+        if (real === dir || isInside(real, dir)) return true;
+    }
+    return false;
+}
+
+/**
+ * Where the config folder lies in `root`, as a path from there with forward
+ * slashes: "" when `root` is that folder or lies in it, null when it is
+ * somewhere else. Compared as both resolve, so links on the way do not matter.
+ */
+export function configDirWithin(root: string): string | null {
+    const top = canonical(root);
+    const own = canonical(getConfigDir());
+    if (top === own || isInside(top, own)) return "";
+    return isInside(own, top) ? relative(top, own).split(sep).join("/") : null;
+}
+
+/** The home directory the operating system has on record for a user id, or null. */
+function homeOnRecord(uid: number): string | null {
+    // The tools are named by full path and get an empty environment, so the
+    // environment that is being checked cannot choose the answer.
+    const ask = (tool: string, args: string[]): string =>
+        spawnSync(tool, args, { encoding: "utf8", timeout: 5000, env: {} }).stdout ?? "";
+    let home: string | undefined;
+    try {
+        if (process.platform === "darwin") {
+            // name:password:uid:gid:class:change:expire:full name:home:shell
+            home = ask("/usr/bin/id", ["-P", String(uid)]).trim().split(":").at(-2);
+        } else {
+            // name:password:uid:gid:full name:home:shell
+            const find = (text: string) => text.split("\n").map(l => l.split(":")).find(f => f[2] === String(uid))?.[5];
+            let passwd = "";
+            try { passwd = readFileSync("/etc/passwd", "utf8"); } catch { /* none in some containers */ }
+            home = find(passwd) ?? find(ask("/usr/bin/getent", ["passwd", String(uid)]));
+        }
+    } catch {
+        return null;
+    }
+    return home && isAbsolute(home) ? home : null;
+}
+
+let knownAccountHomes: string[] | undefined;
+
+/**
+ * This account's home directory as the operating system records it, not as
+ * the environment claims: os.homedir() is $HOME, and under Bun
+ * os.userInfo().homedir follows it too. Under sudo also the home of the
+ * person who ran it. Empty when the system does not say. On Windows the
+ * environment is all there is to ask cheaply.
+ */
+export function accountHomes(opts: { fresh?: boolean } = {}): string[] {
+    if (knownAccountHomes && !opts.fresh) return knownAccountHomes;
+    const uid = process.getuid?.();
+    if (uid === undefined) return (knownAccountHomes = [realHome()]);
+    const uids = [uid];
+    const sudoUid = Number(process.env.SUDO_UID);
+    if (uid === 0 && Number.isInteger(sudoUid) && sudoUid > 0) uids.push(sudoUid);
+    return (knownAccountHomes = uids.map(homeOnRecord).filter((h): h is string => h !== null));
+}
+
+/** Files that mark the top of a checkout, or of a folder with its own environment. */
+const PROJECT_MARKERS = [".git", ".hg", ".svn", ".envrc"];
+
+/** The variable that put the config dir where it is. */
+function configDirVariable(): "XDG_CONFIG_HOME" | "HOME" {
+    const xdg = process.env.XDG_CONFIG_HOME;
+    return xdg && isAbsolute(xdg) ? "XDG_CONFIG_HOME" : "HOME";
 }
 
 /**
@@ -94,33 +173,130 @@ function isInside(child: string, parent: string): boolean {
  * An absolute XDG_CONFIG_HOME can still point into the folder the command runs
  * from: direnv's `.envrc` exports `XDG_CONFIG_HOME=$PWD/.config` happily, and
  * then a cloned repository both supplies the config the CLI trusts and
- * receives the key `auth login` writes. So a config dir inside the current
- * folder is refused unless the current folder is the home directory itself or
- * one of its parents (`cd ~` or `cd /` must keep working), because the real
- * home config lives under those and nothing a repository ships can.
+ * receives the key `auth login` writes. `HOME=$PWD` does the same for
+ * ~/.dosya. So a config dir inside the current folder is refused, unless that
+ * folder is this account's home directory or one of its parents (`cd ~` or
+ * `cd /` must keep working): the real home config lives under those and
+ * nothing a repository ships can. Which directory that is comes from the
+ * operating system (`home`, looked up only when it matters), never from HOME.
+ *
+ * An `.envrc` applies in every subfolder, and a checkout can ship the config
+ * dir as a link to elsewhere, so it is also held against the checkout around
+ * the current folder and against the path as it is named. ~/.dosya and
+ * ~/.config in that home directory are never refused, wherever a link leads:
+ * people do keep them in git and work in there.
  */
-export function configDirProblem(configDir: string, cwd: string = process.cwd(), home: string = realHome()): string | null {
+export function configDirProblem(configDir: string, cwd: string = process.cwd(), home?: string | null): string | null {
     if (!isAbsolute(configDir)) {
         return `Config directory ${configDir} is not an absolute path. ` +
             "Set HOME (or XDG_CONFIG_HOME) to an absolute directory.";
     }
-    if (!isInside(configDir, cwd)) return null;
-    // cwd is the home directory or an ancestor of it - the normal place for ~/.dosya
-    if (canonical(cwd) === canonical(home) || isInside(home, cwd)) return null;
-    return `Config directory ${configDir} is inside the current folder ${cwd}. ` +
-        "dosya does not read or store credentials in the folder it runs from, so a project " +
-        "you cloned cannot supply an API key or workspace of its own, or receive yours. " +
-        "Unset XDG_CONFIG_HOME (or point it outside this folder), or run dosya from another directory.";
+    const variable = configDirVariable();
+    const here = canonical(cwd);
+    // The top of the disk is never a project, so the walk stops before it.
+    for (let dir = here; dirname(dir) !== dir; dir = dirname(dir)) {
+        if (dir !== here && !PROJECT_MARKERS.some(m => existsSync(join(dir, m)))) continue;
+        if (!goesThrough(configDir, dir)) continue;
+        const own = home === undefined ? accountHomes() : home === null ? [] : [home];
+        const isOwn = (h: string) => canonical(variable === "HOME" ? h : join(h, ".config")) === canonical(dirname(configDir));
+        if (own.some(h => goesThrough(h, dir) || isOwn(h))) return null;
+        const [folder, where] = dir === here
+            ? [cwd, `the current folder ${cwd}`]
+            : [dir, `${dir}, the project the current folder belongs to`];
+        // A checkout can bear the very name of the config dir, and be it.
+        return `Config directory ${configDir} is ${canonical(configDir) === dir ? "" : "inside "}${where}. ` +
+            "dosya does not read or store credentials in the folder or project it runs from, so a project " +
+            `you cloned cannot supply an API key or workspace of its own, or receive yours. ${wayOut(configDir, folder, own.length > 0)}`;
+    }
+    return null;
+}
+
+/** What helps when a config dir in `folder` is refused. Nothing that is saved there has to be deleted for it. */
+function wayOut(configDir: string, folder: string, homeOnRecord: boolean): string {
+    const variable = configDirVariable();
+    // Containers can set both. HOME would then put the config dir there again.
+    const homeInIt = variable === "HOME" || goesThrough(realHome(), canonical(folder));
+    let fix = homeInIt ? "Point XDG_CONFIG_HOME somewhere else" : "Unset XDG_CONFIG_HOME or point it somewhere else";
+    if (variable === "HOME") {
+        fix = `HOME is ${dirname(configDir)}, ` + (homeOnRecord
+            ? "which is not the home directory this system has on record for your account. Set HOME to your own home directory"
+            : "and this system has no home directory on record for your account, so dosya cannot tell whether it is yours. Set HOME to a folder somewhere else");
+    }
+    let rest = "";
+    if (holdsConfig(configDir)) {
+        rest = ` If you saved the login or sync pairs in that config directory yourself, leave ${variable} as it is and run dosya from another folder, for example /.`;
+    } else if (homeInIt && !process.env.DOSYA_API_KEY) {
+        rest = " In a container, give the key with DOSYA_API_KEY instead of logging in.";
+    }
+    return `${fix}, or run dosya from a folder outside ${folder}.${rest}`;
+}
+
+const checkedConfigDirs = new Map<string, string | null>();
+
+/** configDirProblem for this run, remembered: the stores in the config dir ask on every request. */
+function currentConfigDirProblem(configDir: string): string | null {
+    const cwd = process.cwd();
+    const key = `${configDir}\0${cwd}`;
+    let problem = checkedConfigDirs.get(key);
+    if (problem === undefined) checkedConfigDirs.set(key, problem = configDirProblem(configDir, cwd));
+    return problem;
 }
 
 /**
- * Exit when the resolved config dir is not a safe place for credentials.
- * `loadConfig`/`saveConfig` call it; `auth login` calls it first thing, so the
- * key is refused before it is typed or sent, not after the server accepted it.
+ * Exit when the config dir is not a safe place for credentials. Everything
+ * that writes there goes through this. `auth login` calls it first thing, so
+ * the key is refused before it is typed or sent, not after the server
+ * accepted it.
  */
-export function assertSafeConfigDir(): void {
-    const problem = configDirProblem(CONFIG_DIR);
+export function assertSafeConfigDir(configDir: string = CONFIG_DIR): void {
+    const problem = currentConfigDirProblem(configDir);
     if (problem) fatal(problem, EXIT.USAGE);
+}
+
+/** For someone without a login. Where one could not be saved it says that, instead of sending them there. */
+export function howToLogIn(): string {
+    return currentConfigDirProblem(CONFIG_DIR) ?? "Run: dosya auth login";
+}
+
+/** For the small state files that only help: false when they must not be read or written. Never exits. */
+export function isConfigDirSafe(configDir: string = getConfigDir()): boolean {
+    try {
+        return currentConfigDirProblem(configDir) === null;
+    } catch {
+        return false; // the current folder is gone
+    }
+}
+
+/** True when the dir holds what a run would trust: the config, or sync pairs and their state. */
+function holdsConfig(configDir: string): boolean {
+    return ["config.json", "sync"].some(name => {
+        try {
+            lstatSync(join(configDir, name));
+            return true;
+        } catch (err) {
+            return (err as NodeJS.ErrnoException).code !== "ENOENT";
+        }
+    });
+}
+
+/**
+ * Whether the config may be read. False means: go on as if there were none.
+ *
+ * Containers often set HOME to the folder they also run from, some of them
+ * XDG_CONFIG_HOME as well, and pass the key in the environment. With no config
+ * there, nothing can steer the command, so it goes on without one (and nothing
+ * is written). A config that is there is refused, not skipped: the person must
+ * know it was not used.
+ */
+export function mayReadConfigDir(configDir: string = CONFIG_DIR): boolean {
+    const problem = currentConfigDirProblem(configDir);
+    if (problem === null) return true;
+    // XDG_CONFIG_HOME alone in the current folder is refused either way, as it
+    // always was. HOME counts as it is given here.
+    const here = canonical(process.cwd());
+    const xdgAlone = configDirVariable() === "XDG_CONFIG_HOME" && isInside(canonical(configDir), here) && !goesThrough(realHome(), here);
+    if (!xdgAlone && isAbsolute(configDir) && !holdsConfig(configDir)) return false;
+    fatal(problem, EXIT.USAGE);
 }
 
 /** Variables that steer where the CLI sends a key or which config it trusts. */
@@ -212,18 +388,39 @@ function warnIfLoosePermissions(): void {
     );
 }
 
-export async function loadConfig(): Promise<DosyaConfig | null> {
-    assertSafeConfigDir();
+/** The stored config, or why the file that is there cannot be used. No file, or an empty one, is neither. */
+function readConfig(): { config: DosyaConfig | null; damage: string | null } {
     try {
-        const text = await Bun.file(CONFIG_FILE).text();
+        const text = readText(CONFIG_FILE);
+        if (text.trim() === "") return { config: null, damage: null };
         const parsed = JSON.parse(text) as DosyaConfig;
-        // Only after a successful parse - warning about the mode of a file we
-        // could not read is noise on top of the real error.
-        warnIfLoosePermissions();
-        return parsed;
-    } catch {
-        return null;
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("it holds no settings");
+        return { config: parsed, damage: null };
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return { config: null, damage: null };
+        // The parser's message quotes what it read, which can be the key.
+        const why = err instanceof SyntaxError ? "it is not valid JSON" : (err as Error).message;
+        return { config: null, damage: `Cannot read your settings from ${CONFIG_FILE}: ${why}.` };
     }
+}
+
+/**
+ * The stored config, or null when there is none, or none that can be read. A
+ * command that must not take a damaged file for a missing one asks
+ * `configDamage()` as well.
+ */
+export async function loadConfig(): Promise<DosyaConfig | null> {
+    if (!mayReadConfigDir()) return null;
+    const { config } = readConfig();
+    // Only after a successful parse - warning about the mode of a file we
+    // could not read is noise on top of the real error.
+    if (config) warnIfLoosePermissions();
+    return config;
+}
+
+/** What is wrong with the config file that is there, or null. */
+export function configDamage(): string | null {
+    return mayReadConfigDir() ? readConfig().damage : null;
 }
 
 export async function saveConfig(config: DosyaConfig): Promise<void> {
@@ -257,22 +454,44 @@ export async function saveConfig(config: DosyaConfig): Promise<void> {
  */
 export async function updateConfig(updates: Partial<DosyaConfig>): Promise<DosyaConfig> {
     const existing = await loadConfig();
+    const damage = configDamage();
+    if (damage) {
+        const kept = `${CONFIG_FILE}.corrupt-${Date.now()}`;
+        renameSync(CONFIG_FILE, kept);
+        warn(`${damage} It was kept as ${kept}, and a new file was started. The old one may still hold an API key.`);
+    }
     const merged = { ...existing, ...updates } as DosyaConfig;
     await saveConfig(merged);
     return merged;
 }
 
-export function deleteConfig(): void {
+/**
+ * Whether the stored key is gone, for a watch that runs on it. Only a config
+ * file that is not there, or one without a key, says so: a file that cannot be
+ * read says nothing.
+ */
+export function storedKeyIsGone(): boolean {
     try {
-        unlinkSync(CONFIG_FILE);
-    } catch {
-        // already gone
+        const parsed = JSON.parse(readText(CONFIG_FILE)) as Partial<DosyaConfig> | null;
+        return !parsed?.api_key;
+    } catch (err) {
+        return (err as NodeJS.ErrnoException).code === "ENOENT";
     }
 }
 
-/** Resolve the API base URL. Precedence: env > config file > default. */
+export function deleteConfig(): void {
+    assertSafeConfigDir();
+    let kept: string[] = [];
+    // The copies updateConfig kept of a damaged file hold a key as well.
+    try { kept = readdirSync(CONFIG_DIR).filter(n => /^config\.json\.corrupt-\d+$/.test(n)); } catch { /* no such folder */ }
+    for (const name of [basename(CONFIG_FILE), ...kept]) {
+        try { unlinkSync(join(CONFIG_DIR, name)); } catch { /* already gone */ }
+    }
+}
+
+/** Resolve the API base URL. Precedence: env > config file > default. A variable that is set to nothing counts as not set. */
 export function resolveApiBase(config: DosyaConfig | null): string {
-    return process.env.DOSYA_API_BASE ?? config?.api_base ?? DEFAULT_API_BASE;
+    return process.env.DOSYA_API_BASE || config?.api_base || DEFAULT_API_BASE;
 }
 
 function originOf(base: string): string {
@@ -309,14 +528,16 @@ export function storedKeyBaseProblem(config: DosyaConfig | null): string | null 
  */
 export async function requireAuth(flagKey?: string): Promise<{ apiKey: string; apiBase: string; config: DosyaConfig | null }> {
     const config = await loadConfig();
-    const givenKey = (flagKey || undefined) ?? process.env.DOSYA_API_KEY;
-    const apiKey = givenKey ?? config?.api_key;
+    const givenKey = flagKey || process.env.DOSYA_API_KEY;
+    const apiKey = givenKey || config?.api_key;
 
     // Through fatal() so a --json run still gets its {ok:false} object on
     // stdout: a script that asked for JSON must never parse an empty document.
-    if (!apiKey) fatal("Not authenticated. Run: dosya auth login", EXIT.AUTH);
+    const damage = config ? null : configDamage();
+    if (!apiKey) fatal(damage ? `${damage} Repair the file, or log in again: dosya auth login (the damaged file is kept)` : `Not authenticated. ${howToLogIn()}`, EXIT.AUTH);
+    if (damage) warn(`${damage} Your default workspace and other settings are not used.`);
 
-    if (givenKey === undefined) {
+    if (!givenKey) {
         const problem = storedKeyBaseProblem(config);
         if (problem) fatal(problem, EXIT.AUTH);
     }

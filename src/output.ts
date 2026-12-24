@@ -156,9 +156,10 @@ function truncateTo(text: string, width: number): string {
 }
 
 /**
- * Print a table with auto-sized columns, respecting terminal width.
+ * Print a table with auto-sized columns, respecting terminal width. With
+ * `cut: false` every cell is printed whole, for values that are typed again.
  */
-export function printTable(headers: string[], rows: string[][]): void {
+export function printTable(headers: string[], rows: string[][], opts: { cut?: boolean } = {}): void {
     const termWidth = process.stdout.columns || 80;
     const colWidths = headers.map((h, i) => {
         const maxRow = rows.reduce((max, row) => Math.max(max, displayWidth(row[i] ?? "")), 0);
@@ -170,7 +171,7 @@ export function printTable(headers: string[], rows: string[][]): void {
     const totalGaps = (colWidths.length - 1) * gap;
     const totalWidth = colWidths.reduce((s, w) => s + w, 0) + totalGaps;
 
-    if (totalWidth > termWidth) {
+    if (totalWidth > termWidth && opts.cut !== false) {
         const available = Math.max(colWidths.length, termWidth - totalGaps);
         const minCol = 8;
         // Shrink columns proportionally, keeping a minimum

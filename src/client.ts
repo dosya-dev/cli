@@ -1,11 +1,17 @@
 import { debug } from "./output";
 import { ApiError, AuthError, MaintenanceError, NetworkError, httpErrorMessage } from "./errors";
 import { getRequestTimeout } from "./runtime";
+import { howToLogIn } from "./config";
 import { DEVICE_ID_HEADER, getDeviceId } from "./device-id";
 import { loadBookmark, saveBookmark, newerBookmark, isWellFormedBookmark } from "./bookmark-store";
 import { assertSecureApiBase } from "./api-base";
 
 export { ApiError, AuthError, MaintenanceError, NetworkError };
+
+/** The work a request belongs to was called off (see DosyaClient.whileNot). */
+export class CalledOffError extends Error {
+    constructor() { super("not done: this was called off"); this.name = "CalledOffError"; }
+}
 
 /** Build a client that honours the global `--timeout` flag. */
 export function createClient(apiBase: string, apiKey: string): DosyaClient {
@@ -17,6 +23,8 @@ export interface ApiResponse<T = unknown> {
     status: number;
     data: T;
     headers: Headers;
+    /** Set on a refusal of a repeat: see ApiError.repeated. */
+    repeated?: boolean;
 }
 
 interface RequestOptions {
@@ -25,7 +33,15 @@ interface RequestOptions {
     rawBody?: ReadableStream | ArrayBuffer | Uint8Array;
     headers?: Record<string, string>;
     timeout?: number;
+    /** Ends the request in place of `timeout`, for a caller that measures silence instead. */
+    signal?: AbortSignal;
     redirect?: RequestRedirect;
+    /**
+     * For a POST that must not be carried out twice, a mail for instance. It
+     * gets a connection of its own, see `keepalive` in request(). Every DELETE
+     * has one anyway.
+     */
+    once?: boolean;
 }
 
 const RETRY_DELAYS = [1000, 3000, 8000];
@@ -85,7 +101,48 @@ export function isUploadSlotLimit(err: unknown): boolean {
     return err instanceof ApiError && err.code === CONCURRENT_UPLOAD_LIMIT;
 }
 
+/** What the server says to an upload that names a version the file is not at any more. */
+export const VERSION_CONFLICT = "version_conflict";
+
+/** Whether an upload was refused because the file has a newer version than the one it was made from. */
+export function isVersionConflict(err: unknown): boolean {
+    return err instanceof ApiError && err.status === 409 && err.message === VERSION_CONFLICT;
+}
+
 const MAX_RETRY_AFTER_MS = 60_000;
+
+const MAX_REDIRECTS = 5;
+
+/**
+ * fetch that follows a redirect by itself, and takes only the caller's own
+ * headers to another origin. fetch drops nothing but the credentials it knows:
+ * the id of this installation went along to wherever a redirect pointed. What
+ * is no plain read does not leave the origin at all, the redirect is then the
+ * answer.
+ */
+async function fetchFollowing(url: string, init: RequestInit, callerHeaders: Record<string, string> = {}): Promise<Response> {
+    // fetch refuses a redirect of a stream by itself.
+    if (init.redirect !== "follow" || init.body instanceof ReadableStream) return fetch(url, init);
+    let next = { ...init, redirect: "manual" as const };
+    for (let hop = 0; ; hop++) {
+        const response = await fetch(url, next);
+        const location = [301, 302, 303, 307, 308].includes(response.status) ? response.headers.get("location") : null;
+        if (location === null) return response;
+        const target = new URL(location, url);
+        const reads = next.method === "GET" || next.method === "HEAD";
+        const becomesGet = !reads && (response.status === 303 || (response.status < 303 && next.method === "POST"));
+        const leaves = target.origin !== new URL(url).origin;
+        if (leaves && !reads && !becomesGet) return response;
+        await response.body?.cancel().catch(() => {});
+        if (hop === MAX_REDIRECTS) throw new NetworkError("Too many redirects.");
+        if (becomesGet) {
+            const { "Content-Type": _type, ...headers } = next.headers as Record<string, string>;
+            next = { ...next, method: "GET", headers, body: undefined };
+        }
+        if (leaves) next = { ...next, headers: callerHeaders };
+        url = target.href;
+    }
+}
 
 /**
  * Methods that are safe to replay after a 5xx or a transport error.
@@ -98,7 +155,7 @@ const MAX_RETRY_AFTER_MS = 60_000;
 const RETRYABLE_METHODS = new Set(["GET", "HEAD", "PUT"]);
 
 /** Parse a Retry-After header (delta-seconds or HTTP-date) into milliseconds. */
-function parseRetryAfter(value: string | null): number | null {
+export function parseRetryAfter(value: string | null): number | null {
     if (!value) return null;
 
     const seconds = Number(value);
@@ -129,6 +186,10 @@ export class DosyaClient {
      */
     private d1Bookmark: string | null = null;
     private readonly persistBookmark: boolean;
+    /** When requests began to end in server errors or without an answer; null once one is answered. */
+    private awaySince: number | null = null;
+    /** Whether the API has answered this client at all. */
+    private answered = false;
 
     constructor(apiBase: string, apiKey: string, defaultTimeout = 30_000, opts: { persistBookmark?: boolean } = {}) {
         // Before anything can send the key: every request carries it.
@@ -140,9 +201,33 @@ export class DosyaClient {
         if (this.persistBookmark) this.d1Bookmark = loadBookmark(this.apiBase);
     }
 
+    /**
+     * This client for one piece of work that can be called off: once `over`
+     * says so, every further request throws `CalledOffError` unsent.
+     */
+    whileNot(over: () => boolean): DosyaClient {
+        const bound = Object.create(this) as DosyaClient;
+        bound.request = async <T>(path: string, opts?: RequestOptions) => {
+            if (over()) throw new CalledOffError();
+            return this.request<T>(path, opts);
+        };
+        return bound;
+    }
+
     /** The bookmark this client sends; exposed for tests. */
     get bookmark(): string | null {
         return this.d1Bookmark;
+    }
+
+    /**
+     * For how long the API has answered nothing but server errors, or not at
+     * all, in milliseconds. A refusal is an answer. While the API has not
+     * answered this client once, nobody knows how long it has been like that:
+     * Infinity.
+     */
+    awayFor(): number {
+        if (this.awaySince === null) return 0;
+        return this.answered ? Date.now() - this.awaySince : Infinity;
     }
 
     /**
@@ -180,14 +265,19 @@ export class DosyaClient {
         const contentType = response.headers.get("content-type") ?? "";
         if (contentType.includes("application/json")) {
             const body = await response.json().catch(() => null) as Record<string, unknown> | null;
-            const msg = typeof body?.error === "string" ? (body.error as string).trim() : "";
+            const error = typeof body?.error === "string" ? body.error.trim() : "";
+            // Some answers have the code in `error` and the sentence for
+            // people in `message` (a locked backup, for one).
+            const sentence = typeof body?.message === "string" ? body.message.trim() : "";
+            const errorIsCode = sentence !== "" && /^[a-z]+(_[a-z]+)+$/.test(error);
+            const msg = errorIsCode ? sentence : error;
             const errorCode = errorCodeOf(response.status, body, msg);
             // `code` and `error_code` are the same thing under two names: the
             // platform switch answers with `code`, the upload gates with
             // `error_code`. Both are kept so every reader finds the one it
             // looks for - dropping `error_code` here is what stopped the
             // upload commands from ever waiting for a free upload slot.
-            const code = typeof body?.code === "string" ? (body.code as string) : errorCode;
+            const code = typeof body?.code === "string" ? (body.code as string) : errorCode ?? (errorIsCode ? error : undefined);
             return {
                 ...(msg ? { error: msg } : {}),
                 ...(code ? { code } : {}),
@@ -252,22 +342,35 @@ export class DosyaClient {
         const canResend = !isStreamBody;
         const canReplay = canResend && RETRYABLE_METHODS.has(method);
         const maxRetries = RETRY_DELAYS.length;
+        // A try ended without telling whether the server did what it asked.
+        let unsure = false;
 
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
             try {
                 debug(`${method} ${url} (attempt ${attempt + 1})`);
 
-                const response = await fetch(url, {
+                const response = await fetchFollowing(url, {
                     method,
                     headers,
                     body: fetchBody,
-                    redirect: opts.redirect ?? "follow",
-                    signal: AbortSignal.timeout(timeoutMs),
-                });
+                    // The check above knows only the first address. A file in
+                    // memory would be sent on to wherever a redirect points; a
+                    // stream cannot be, fetch refuses that by itself.
+                    redirect: opts.redirect ?? (opts.rawBody && !isStreamBody ? "manual" : "follow"),
+                    // When a connection that was used before drops, Bun sends
+                    // the request again by itself, a DELETE and a POST too. It
+                    // never does so on a new connection.
+                    ...(method === "DELETE" || opts.once ? { keepalive: false } : {}),
+                    signal: opts.signal ?? AbortSignal.timeout(timeoutMs),
+                }, opts.headers);
 
                 debug(`${method} ${url} → ${response.status}`);
 
-                this.noteBookmark(response.headers.get("x-d1-bookmark"));
+                if (this.isSameOrigin(response.url || url)) this.noteBookmark(response.headers.get("x-d1-bookmark"));
+                if (response.status < 500) {
+                    this.awaySince = null;
+                    this.answered = true;
+                } else this.awaySince ??= Date.now();
 
                 // Auth errors - never retry. A 401 almost always means the key
                 // is bad, so the re-auth hint is the most useful thing to say. A
@@ -276,7 +379,7 @@ export class DosyaClient {
                 // message instead of hiding it behind a generic string.
                 if (response.status === 401) {
                     await response.body?.cancel().catch(() => {});
-                    throw new AuthError("Authentication failed. Run 'dosya auth login' to re-authenticate.", 401);
+                    throw new AuthError(`Authentication failed. ${howToLogIn()}`, 401);
                 }
                 if (response.status === 403) {
                     const { error } = await this.errorData(response);
@@ -299,7 +402,7 @@ export class DosyaClient {
                 // status-based fallback, never a bare "Unknown error".
                 if (response.status >= 400 && response.status < 500) {
                     const data = await this.errorData(response) as T;
-                    return { ok: false, status: response.status, data, headers: response.headers };
+                    return { ok: false, status: response.status, data, headers: response.headers, repeated: unsure };
                 }
 
                 // A gated surface (e.g. the CLI) switched off by an admin
@@ -323,6 +426,7 @@ export class DosyaClient {
 
                 // Retry 5xx where the method allows it
                 if (response.status >= 500 && canReplay && attempt < maxRetries) {
+                    unsure = true;
                     lastError = new Error(`Server error: ${response.status}`);
                     debug(`Retrying in ${RETRY_DELAYS[attempt]}ms...`);
                     if (!maintenanceCheck) await response.body?.cancel().catch(() => {});
@@ -350,6 +454,7 @@ export class DosyaClient {
                 // Re-throw typed errors immediately
                 if (err instanceof AuthError) throw err;
                 if (err instanceof MaintenanceError) throw err;
+                this.awaySince ??= Date.now();
 
                 // Classify the error
                 if (err instanceof DOMException && err.name === "TimeoutError") {
@@ -359,6 +464,7 @@ export class DosyaClient {
                 } else if (err instanceof TypeError && (err.message.includes("fetch") || err.message.includes("connect"))) {
                     lastError = new NetworkError(
                         `Cannot reach ${this.apiBase}. Check your internet connection.`,
+                        { cause: err },
                     );
                 } else {
                     lastError = err as Error;
@@ -367,6 +473,7 @@ export class DosyaClient {
                 // A transport error gives no proof the server didn't act, so
                 // only idempotent methods may be replayed.
                 if (canReplay && attempt < maxRetries) {
+                    unsure = true;
                     debug(`Request error: ${lastError.message}. Retrying in ${RETRY_DELAYS[attempt]}ms...`);
                     await Bun.sleep(RETRY_DELAYS[attempt]);
                     continue;
@@ -383,7 +490,7 @@ export class DosyaClient {
         if (!res.ok) {
             const err = res.data as { error?: string };
             const msg = typeof err?.error === "string" && err.error.trim() ? err.error.trim() : httpErrorMessage(res.status);
-            throw new ApiError(msg, res.status, apiErrorCode(res.data));
+            throw new ApiError(msg, res.status, apiErrorCode(res.data), res.repeated);
         }
         return res.data;
     }

@@ -1,10 +1,12 @@
 import { sha256File } from "./hash";
 import { fileIdentity, identityChange, FileChangedDuringUploadError, type FileIdentity } from "./multipart";
+import { sourceFile } from "./pinned-source";
 
 /**
  * Guards for sending a whole local file in one request (`dosya upload`'s
- * single PUT and its batch door): the bytes sent must be one state of the
- * file, and the run must not report success when they might not be.
+ * single PUT and its batch door, and the small files of both upload and sync):
+ * the bytes sent must be one state of the file, and the run must not report
+ * success when they might not be.
  */
 
 /**
@@ -20,6 +22,23 @@ export async function hashBetweenIdentityChecks(filePath: string, size: number):
     const change = identityChange(before, fileIdentity(filePath));
     if (change) throw new FileChangedDuringUploadError(filePath, change);
     return { before, sha256 };
+}
+
+/**
+ * A small file read whole, with the SHA-256 of exactly these bytes and the
+ * file's identity before and after the read. Whether a difference between the
+ * two means "changed" is the caller's to say: sync lets the bytes decide when
+ * only the change time moved. Throws {@link FileChangedDuringUploadError} when
+ * the file, or what could be read of it, is not the size the upload was opened
+ * for.
+ */
+export async function readWhole(filePath: string, size: number): Promise<{ before: FileIdentity; after: FileIdentity; bytes: Uint8Array; sha256: string }> {
+    const before = fileIdentity(filePath);
+    if (before.size !== size) throw new FileChangedDuringUploadError(filePath, `it is ${before.size} bytes, the upload was opened for ${size}`);
+    const bytes = new Uint8Array(await sourceFile(filePath).arrayBuffer());
+    if (bytes.byteLength !== size) throw new FileChangedDuringUploadError(filePath, `${bytes.byteLength} bytes were read from a ${size}-byte file`);
+    const sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+    return { before, after: fileIdentity(filePath), bytes, sha256 };
 }
 
 /**

@@ -74,6 +74,7 @@ async function toggle(mode: "add" | "remove", args: string[], flags: Record<stri
         targets = await resolver.resolveMany(args, {
             workspace: flags.workspace,
             defaultWorkspace: config?.default_workspace,
+            eitherKind: true,
         });
     } catch (err) {
         return fatalError(err);

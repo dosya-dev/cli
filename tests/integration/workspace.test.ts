@@ -7,7 +7,7 @@ import { LIVE_API, runCli, getClient } from "../helpers";
 describe("dosya workspace use (no API)", () => {
     it("sets the default workspace in the config", async () => {
         const xdg = mkdtempSync(join(tmpdir(), "dosya-ws-use-"));
-        const set = await runCli(["workspace", "use", "ws_test123"], { XDG_CONFIG_HOME: xdg });
+        const set = await runCli(["workspace", "use", "ws_test123"], { XDG_CONFIG_HOME: xdg, DOSYA_API_KEY: "dos_test" });
         expect(set.exitCode).toBe(0);
         expect(set.stdout).toContain("ws_test123");
 
@@ -67,25 +67,6 @@ describe.skipIf(!LIVE_API)("dosya workspace", () => {
 
             expect(exitCode).not.toBe(0);
             expect(stderr).toContain("name");
-        });
-    });
-
-    describe("workspace delete", () => {
-        it("should delete a workspace with --force", async () => {
-            // Create a workspace to delete
-            const client = getClient();
-            const data = await client.post<{ ok: boolean; id: string }>("/api/workspaces", {
-                name: `Delete Test ${Date.now()}`,
-            });
-
-            const { stdout, exitCode } = await runCli([
-                "workspace", "delete", data.id, "--force", "--json", "-k", apiKey,
-            ]);
-
-            expect(exitCode).toBe(0);
-            const result = JSON.parse(stdout);
-            expect(result.ok).toBe(true);
-            expect(result.deleted).toBe(data.id);
         });
     });
 

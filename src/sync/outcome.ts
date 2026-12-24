@@ -27,6 +27,8 @@ export interface CycleOutcome {
     diverged?: unknown[];
     /** Local paths the scan left out: too deep or too large (see ScanResult.skipped). */
     skippedLocal?: unknown[];
+    /** Changes made here in a folder that is locked on dosya. */
+    locked?: { waiting: number };
 }
 
 export function cycleStatus(r: CycleOutcome): RunStatus {
@@ -38,6 +40,7 @@ export function cycleStatus(r: CycleOutcome): RunStatus {
     if ((r.unreadable?.length ?? 0) > 0) return "partial";
     if ((r.diverged?.length ?? 0) > 0) return "partial";
     if ((r.skippedLocal?.length ?? 0) > 0) return "partial";
+    if ((r.locked?.waiting ?? 0) > 0) return "partial";
     return "ok";
 }
 
@@ -72,6 +75,9 @@ export function perFileResults(plan: SyncAction[], failures: SyncFailure[]): Fil
     const byPath = new Map<string, string>();
     const pathless: { kind: string; error: string }[] = [];
     for (const f of failures) {
+        // These name a local file whose name another one has on the server.
+        // Its own upload, under the name it was given there, may well be done.
+        if (f.pending && /^(name-in-use|renamed-on-dosya) /.test(f.action)) continue;
         if (f.path !== undefined) {
             if (!byPath.has(f.path)) byPath.set(f.path, f.error);
         } else {

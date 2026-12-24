@@ -17,6 +17,7 @@
  * character and miss it.
  */
 import { lstatSync, realpathSync, openSync, writeSync, closeSync, rmSync } from "fs";
+import { nameWithEnding } from "../file-name";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "path";
 import { randomBytes } from "crypto";
 
@@ -28,7 +29,9 @@ import { randomBytes } from "crypto";
 export function isSafeRelPath(relPath: string): boolean {
     if (typeof relPath !== "string" || relPath.length === 0) return false;
     if (/[\x00-\x1f]/.test(relPath)) return false;        // NUL / control chars
-    if (/^[a-zA-Z]:/.test(relPath)) return false;         // C:\ drive-qualified
+    // C:\ drive-qualified. "A: Contracts" is an ordinary name everywhere but on
+    // Windows, where isSafeLocalRelPath refuses every colon.
+    if (/^[a-zA-Z]:(?=[\\/]|$)/.test(relPath)) return false;
     if (/^[\\/]/.test(relPath)) return false;             // absolute / UNC / leading separator
     for (const seg of relPath.split(/[\\/]/)) {
         if (seg === "" || seg === "." || seg === "..") return false;
@@ -243,8 +246,8 @@ export function landsInExcluded(root: string, relPath: string, isExcluded: (relP
  * ends in `.dosya-partial`, which the sync scanner ignores.
  */
 export function openExclusiveTemp(finalPath: string): { fd: number; path: string } {
-    const candidates = [`${finalPath}.dosya-partial`];
-    for (let i = 0; i < 8; i++) candidates.push(`${finalPath}.${randomBytes(6).toString("hex")}.dosya-partial`);
+    const candidates = [nameWithEnding(finalPath, ".dosya-partial")];
+    for (let i = 0; i < 8; i++) candidates.push(nameWithEnding(finalPath, `.${randomBytes(6).toString("hex")}.dosya-partial`));
     let lastErr: unknown;
     for (const path of candidates) {
         try {

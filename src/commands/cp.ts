@@ -1,14 +1,15 @@
 import { createClient } from "../client";
 import { requireAuth } from "../config";
 import { printJson, fatal, fatalError, log, EXIT } from "../output";
-import { Resolver } from "../resolver";
+import { Resolver, assertSameWorkspace } from "../resolver";
 
 const HELP = `Copy a file into a folder on dosya.dev.
 
 Usage: dosya cp <file> <dest-folder> [flags]
 
 <file> and <dest-folder> may be ids or paths. Use a bare workspace (ws_id:) as
-the destination to copy into the workspace root.
+the destination to copy into the workspace root. Both ends must be in the same
+workspace.
 
 Flags:
   --workspace, -w <id>   Workspace for path lookups (or set a default)
@@ -44,6 +45,7 @@ export async function cp(args: string[], flags: Record<string, string>): Promise
         }
         const destFolder = await resolver.resolve(dest, { ...opts, expect: "folder" });
         const folderId = destFolder.id || null;
+        if (folderId === null) await assertSameWorkspace(client, src, destFolder, "Copying");
 
         const res = await client.post<{ ok: boolean; file_id: string; name: string }>(
             `/api/files/${encodeURIComponent(src.id)}/copy`,

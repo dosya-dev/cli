@@ -7,17 +7,20 @@ import { basename } from "path";
  */
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** One day. A timer cannot be set much further than that: it would go off at once. */
+const MAX_TIMEOUT_S = 86_400;
 
 let requestTimeoutMs = DEFAULT_TIMEOUT_MS;
 let timeoutWasSet = false;
 
-/** Apply `--timeout <sec>`. Ignores junk values and keeps the default. */
-export function setRequestTimeout(rawSeconds: string | undefined): void {
-    if (!rawSeconds) return;
-    const seconds = Number(rawSeconds);
-    if (!Number.isFinite(seconds) || seconds <= 0) return;
+/** Apply `--timeout <sec>`. Returns why the value cannot be used, or null. */
+export function setRequestTimeout(rawSeconds: string | undefined): string | null {
+    if (rawSeconds === undefined) return null;
+    const seconds = rawSeconds.trim() === "" ? NaN : Number(rawSeconds);
+    if (!(seconds > 0 && seconds <= MAX_TIMEOUT_S)) return `--timeout takes a number of seconds from above 0 to ${MAX_TIMEOUT_S}, not "${rawSeconds}".`;
     requestTimeoutMs = Math.round(seconds * 1000);
     timeoutWasSet = true;
+    return null;
 }
 
 export function getRequestTimeout(): number {

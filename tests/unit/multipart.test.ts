@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync, utimesSync, existsSync, statSync } 
 import { join } from "path";
 import { tmpdir } from "os";
 import {
-    uploadMultipart, UploadSessionMismatchError, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, isUploadSidecarName,
+    uploadMultipart, runResumableUpload, type SessionInit, UploadSessionMismatchError, loadUploadSession, saveUploadSession, removeUploadSession, makeSidecar, isUploadSidecarName,
     type ResumableInfo, type UploadDestination,
 } from "../../src/multipart";
 import { SyncRemote } from "../../src/sync/remote";
@@ -423,7 +423,11 @@ describe("sync upload: a resumed session the server does not know", () => {
                 if (path.includes("upl_ws_1_Theirs")) throw new ApiError("Upload session not found", 404);
                 return { ok: true, session_id: path.split("/")[3], size_bytes: SIZE, part_size: 10, total_parts: 3, uploaded_parts: [] };
             },
+            awayFor: () => 0,
             async request(path: string, init: { method?: string }) {
+                // The small test file stands for a large one: this server
+                // does not take it in one request.
+                if (path.startsWith("/api/upload/file?")) return { ok: false, status: 404, headers: new Headers(), data: {} };
                 calls.push(`${init.method} ${path}`);
                 if (path === "/api/upload/init") {
                     const id = `upl_ws_1_Fresh${++inits}`;
@@ -501,7 +505,11 @@ describe("sync upload falls back to a fresh session", () => {
                 const id = path.split("/")[3];
                 return { ok: true, status: "uploading", bytes_uploaded: 0, uploaded_parts: [], has_multipart: true, ...statusFor(id) };
             },
+            awayFor: () => 0,
             async request(path: string, init: { method?: string }) {
+                // The small test file stands for a large one: this server
+                // does not take it in one request.
+                if (path.startsWith("/api/upload/file?")) return { ok: false, status: 404, headers: new Headers(), data: {} };
                 calls.push(`${init.method} ${path}`);
                 if (path === "/api/upload/init") {
                     const id = `upl_ws_1_Fresh${++inits}`;
@@ -558,6 +566,84 @@ describe("sync upload falls back to a fresh session", () => {
         expect(calls.filter(c => c.includes("upl_ws_1_Stale"))).toEqual(["GET /api/upload/upl_ws_1_Stale/status"]);
         expect(calls.at(-1)).toBe("POST /api/upload/upl_ws_1_Fresh1/complete");
     });
+});
+
+describe("a session that the server has ended for good", () => {
+    const GONE = { ok: false, status: 404, data: { error: "Upload session is no longer available - start the upload again", code: "upload_session_gone" } };
+    const BUSY = { ok: false, status: 503, data: { error: "Storage is busy, try again" } };
+    const DEAD = "upl_ws_1_Dead";
+    const sidecar = () => loadUploadSession(filePath, SIZE, API_BASE, DEST);
+
+    /** All parts of the dead session are listed as stored; `refusals` answer its completions and those of the fresh ones, in order. */
+    function server(refusals: { ok: boolean; status: number; data: unknown }[]) {
+        const calls: string[] = [];
+        let inits = 0;
+        const reply = (data: unknown) => ({ ok: true, status: 200, headers: new Headers(), data });
+        const client = {
+            apiBase: API_BASE,
+            async get(path: string) {
+                calls.push(`GET ${path}`);
+                const id = path.split("/")[3];
+                const parts = id === DEAD ? [1, 2, 3] : [];
+                return { ok: true, session_id: id, status: id === DEAD ? "failed" : "pending", size_bytes: SIZE, part_size: 10, total_parts: 3, bytes_uploaded: parts.length ? SIZE : 0, uploaded_parts: parts };
+            },
+            awayFor: () => 0,
+            async request(path: string, init: { method?: string }) {
+                if (path.startsWith("/api/upload/file?")) return { ok: false, status: 404, headers: new Headers(), data: {} };
+                calls.push(`${init.method} ${path}`);
+                if (path === "/api/upload/init") {
+                    const id = `upl_ws_1_Fresh${++inits}`;
+                    return reply({ ok: true, session_id: id, upload_url: `/api/upload/${id}`, resumable: resumable(id) });
+                }
+                if (path.endsWith("/complete")) {
+                    const refusal = refusals.shift();
+                    if (refusal) return { ...refusal, headers: new Headers() };
+                    return reply({ ok: true, file: { id: "file_1", name: "big.bin", size_bytes: SIZE, version: 1, created_at: 5 } });
+                }
+                return reply({ ok: true, part_number: Number(path.split("/").pop()), etag: "t" });
+            },
+        };
+        const init = async () => (await client.request("/api/upload/init", { method: "POST" })).data as SessionInit;
+        return { client, calls, init };
+    }
+    type Server = ReturnType<typeof server>;
+
+    const ways: [string, (s: Server) => Promise<unknown>][] = [
+        ["dosya upload", ({ client, init }) => runResumableUpload({
+            client: client as never, filePath, size: SIZE, dest: DEST, init, multipart: { concurrency: 1 },
+        })],
+        ["dosya sync", ({ client }) => new SyncRemote(client as never, "ws_1")
+            .uploadViaInit(filePath, DEST.file_name, SIZE, "application/octet-stream", DEST.folder_id, DEST.file_id)],
+    ];
+    for (const [name, upload] of ways) {
+        const resumeDead = () => saveUploadSession(filePath, makeSidecar(filePath, DEAD, SIZE, resumable(DEAD), DEST));
+
+        it(`${name}: sends the file as a new upload in the same run`, async () => {
+            resumeDead();
+            const s = server([GONE]);
+            await upload(s);
+            expect(s.calls.slice(0, 3)).toEqual([`GET /api/upload/${DEAD}/status`, `POST /api/upload/${DEAD}/complete`, "POST /api/upload/init"]);
+            expect(s.calls.filter(c => c.startsWith("PUT /api/upload/upl_ws_1_Fresh1/part/"))).toHaveLength(3);
+            expect(s.calls.at(-1)).toBe("POST /api/upload/upl_ws_1_Fresh1/complete");
+            expect(existsSync(`${filePath}.dosya-upload`)).toBe(false);
+        });
+
+        it(`${name}: starts over once, and leaves no resume file of a dead session behind`, async () => {
+            resumeDead();
+            const s = server([GONE, GONE]);
+            await expect(upload(s)).rejects.toThrow("no longer available");
+            expect(s.calls.filter(c => c === "POST /api/upload/init")).toHaveLength(1);
+            expect(existsSync(`${filePath}.dosya-upload`)).toBe(false);
+        });
+
+        it(`${name}: keeps the session when the server is only busy`, async () => {
+            resumeDead();
+            const s = server([BUSY]);
+            await expect(upload(s)).rejects.toThrow("busy");
+            expect(s.calls).not.toContain("POST /api/upload/init");
+            expect(sidecar()?.session_id).toBe(DEAD);
+        });
+    }
 });
 
 // Bug report 2026-12-05, issue 10: `upload -r` uploaded leftover sidecars.

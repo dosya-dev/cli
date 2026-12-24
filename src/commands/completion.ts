@@ -1,4 +1,7 @@
 import { fatal, EXIT } from "../output";
+import { GLOBAL_FLAGS, SHORT_FLAGS, VALUE_FLAGS } from "../parse-args";
+import { CONFIG_KEYS } from "../config-keys";
+import { SHARE_FLAGS } from "./share-flags";
 
 const HELP = `Generate shell completion scripts.
 
@@ -15,177 +18,214 @@ export function completionHelp(): void {
     console.log(HELP);
 }
 
-const BASH_COMPLETION = `# dosya bash completion
+interface Command {
+    about: string;
+    /** Its subcommands, and what each of them does. */
+    subs?: Record<string, string>;
+    /** Its flags, next to the ones every command takes. */
+    flags?: readonly string[];
+    /** Words that come after a subcommand (or after the command itself, under ""). */
+    words?: Record<string, readonly string[]>;
+    /** It takes files or folders of this computer. */
+    files?: true;
+}
+
+/**
+ * All that the three scripts know. A test holds it against the help of each
+ * command, so a flag that is documented is completed as well.
+ */
+export const COMMANDS: Record<string, Command> = {
+    auth: { about: "Log in or out", subs: { login: "Authenticate with API key", logout: "Clear stored credentials" }, flags: ["api", "revoke"] },
+    upload: { about: "Upload a file or folder", flags: ["folder", "recursive", "contents", "parallel", "version-of", "skip-existing"], files: true },
+    download: { about: "Download a file, a folder or a zip", flags: ["output", "recursive", "zip", "connections", "force", "no-verify", "allow-sensitive"] },
+    ls: { about: "List files in workspace", flags: ["folder", "query", "page", "sort"] },
+    search: { about: "Search files, folders and shares", flags: ["type", "page"] },
+    info: { about: "Show file metadata" },
+    stat: { about: "Show file metadata" },
+    tree: { about: "Print the folder tree" },
+    usage: { about: "Show storage usage and quota" },
+    df: { about: "Show storage usage and quota" },
+    mkdir: { about: "Create a folder" },
+    cp: { about: "Copy a file into a folder" },
+    star: { about: "Add to favourites" },
+    unstar: { about: "Remove from favourites" },
+    starred: { about: "List favourites" },
+    trash: { about: "Manage the trash", subs: { list: "List the trash", restore: "Restore from the trash", empty: "Empty the trash" }, flags: ["force"] },
+    versions: { about: "List or restore file versions", subs: { restore: "Restore a version" } },
+    share: {
+        about: "Create and manage share links",
+        subs: { list: "List share links", revoke: "Revoke a share link", email: "Send a link by email", bundle: "Share several files with one link" },
+        flags: SHARE_FLAGS["share email"],
+    },
+    rm: { about: "Delete files or folders", flags: ["permanent", "force"] },
+    mv: { about: "Move or rename files or folders" },
+    sync: {
+        about: "Bidirectional folder sync",
+        subs: {
+            add: "Create a sync pair", list: "List sync pairs", status: "Show pair status", run: "Sync once", watch: "Sync continuously",
+            stop: "Stop the background watcher", "allow-sensitive": "Let a pair write sensitive paths", reset: "Forget what a pair has synced", remove: "Remove a pair",
+        },
+        flags: ["mode", "conflict", "exclude", "one-file-system", "allow-sensitive", "dry-run", "allow-deletes", "daemon", "force"],
+        files: true,
+    },
+    verify: { about: "Check a local folder is safely on dosya", flags: ["pair", "size-only", "size-only-ok", "strict", "hash-wait", "parallel"], files: true },
+    workspace: {
+        about: "Manage workspaces",
+        subs: { list: "List workspaces", use: "Set the default workspace", create: "Create workspace", delete: "Show where to delete a workspace" },
+        flags: ["name", "id"],
+    },
+    member: { about: "Manage workspace members", subs: { list: "List members", roles: "List roles", invite: "Invite member" }, flags: ["email", "role"] },
+    whoami: { about: "Show current user info" },
+    config: {
+        about: "Manage CLI configuration",
+        subs: { get: "Get config value", set: "Set config value", path: "Show config path" },
+        words: { get: CONFIG_KEYS, set: CONFIG_KEYS },
+    },
+    completion: { about: "Generate shell completion", words: { "": ["bash", "zsh", "fish"] } },
+    uninstall: { about: "Remove dosya CLI and config", flags: ["force"] },
+    upgrade: { about: "Upgrade to the latest version", flags: ["force", "allow-custom-host"] },
+};
+
+/** What each flag is for, and the values it can have. None of them may contain a quote, a bracket or a colon. */
+const FLAGS: Record<string, { about: string; values?: readonly string[]; path?: true }> = {
+    "allow-custom-host": { about: "Allow an upgrade from another host" },
+    "allow-deletes": { about: "Apply deletions the safety check held back" },
+    "allow-sensitive": { about: "Also write paths that can run code or grant access" },
+    api: { about: "API base URL" },
+    conflict: { about: "Conflict strategy", values: ["last-write-wins", "keep-both"] },
+    connections: { about: "Parallel connections" },
+    contents: { about: "Upload what is in the folder, without the folder" },
+    daemon: { about: "Run in the background" },
+    debug: { about: "Verbose diagnostic output" },
+    "dry-run": { about: "Plan without transferring" },
+    email: { about: "Email address" },
+    exclude: { about: "Ignore glob" },
+    expires: { about: "Expiration in days" },
+    folder: { about: "Folder ID" },
+    force: { about: "Skip confirmation" },
+    "hash-wait": { about: "Seconds to wait for hashes" },
+    help: { about: "Show help" },
+    id: { about: "Workspace ID" },
+    json: { about: "Output as JSON" },
+    key: { about: "API key override" },
+    lock: { about: "Lock mode", values: ["none", "view_only", "full_lock"] },
+    message: { about: "Message" },
+    mode: { about: "Sync mode", values: ["two-way", "push", "push-safe", "pull", "pull-safe"] },
+    name: { about: "Workspace name" },
+    "no-color": { about: "Disable colors" },
+    "no-verify": { about: "Skip the check of the hash" },
+    "one-file-system": { about: "Stay on the filesystem of the root" },
+    output: { about: "Output path", path: true },
+    page: { about: "Page number" },
+    pair: { about: "Sync pair ID" },
+    parallel: { about: "How many at once" },
+    password: { about: "Password" },
+    permanent: { about: "Permanent delete" },
+    query: { about: "Filter by name" },
+    quiet: { about: "Suppress non-essential output" },
+    recursive: { about: "Include everything below a folder" },
+    restrict: { about: "Only the recipients can open the link" },
+    revoke: { about: "Revoke the key on the server as well" },
+    role: { about: "Role", values: ["Member", "Admin", "Viewer"] },
+    "size-only": { about: "Compare sizes only" },
+    "size-only-ok": { about: "Accept files without a hash when the size matches" },
+    "skip-existing": { about: "Skip files that are on dosya already" },
+    sort: { about: "Sort order", values: ["newest", "oldest", "largest", "smallest"] },
+    strict: { about: "Also fail on files that are only on dosya" },
+    "strip-metadata": { about: "Serve photos without location and camera metadata" },
+    timeout: { about: "Request timeout in seconds" },
+    type: { about: "Filter kind", values: ["documents", "images", "videos"] },
+    version: { about: "Show version" },
+    "version-of": { about: "Upload as a new version of a file" },
+    workspace: { about: "Workspace ID" },
+    zip: { about: "Download several files as a zip" },
+};
+
+const GLOBALS = [...GLOBAL_FLAGS];
+
+/** The short form of a flag, where the command has one. `-c` is --parallel for the commands without --connections. */
+function shortOf(flag: string, command?: Command): string | undefined {
+    if (flag === "parallel" && command) return "c";
+    return Object.keys(SHORT_FLAGS).find(short => SHORT_FLAGS[short] === flag);
+}
+
+const spelled = (flags: readonly string[], command?: Command): string[] =>
+    flags.flatMap(flag => {
+        const short = shortOf(flag, command);
+        return short ? [`--${flag}`, `-${short}`] : [`--${flag}`];
+    });
+
+function bashScript(): string {
+    const cases = Object.entries(COMMANDS).map(([name, command]) => {
+        const flags = spelled([...(command.flags ?? []), ...GLOBALS], command).join(" ");
+        const lines = [`            if [[ "$cur" == -* ]]; then`, `                COMPREPLY=( $(compgen -W "${flags}" -- "$cur") )`];
+        const first = [...Object.keys(command.subs ?? {}), ...(command.words?.[""] ?? [])];
+        if (first.length > 0) {
+            // `share` and `versions` take a target in the same place, which only the server knows.
+            lines.push(`            elif [[ $COMP_CWORD -eq 2 ]]; then`, `                COMPREPLY=( $(compgen -W "${first.join(" ")}" -- "$cur") )`);
+        }
+        for (const [sub, words] of Object.entries(command.words ?? {})) {
+            if (sub === "") continue;
+            lines.push(`            elif [[ $COMP_CWORD -eq 3 && "\${COMP_WORDS[2]}" == "${sub}" ]]; then`, `                COMPREPLY=( $(compgen -W "${words.join(" ")}" -- "$cur") )`);
+        }
+        if (command.files) lines.push(`            else`, `                COMPREPLY=( $(compgen -f -- "$cur") )`);
+        return [`        ${name})`, ...lines, `            fi`, `            return 0`, `            ;;`].join("\n");
+    });
+    const values = Object.entries(FLAGS).filter(([, flag]) => flag.values || flag.path).map(([name, flag]) => {
+        const short = shortOf(name);
+        const words = flag.values ? `-W "${flag.values.join(" ")}"` : "-f";
+        return `        --${name}${short ? `|-${short}` : ""}) COMPREPLY=( $(compgen ${words} -- "$cur") ); return 0 ;;`;
+    });
+    return `# dosya bash completion
 _dosya_completions() {
-    local cur prev commands subcommands
+    local cur prev
     COMPREPLY=()
     cur="\${COMP_WORDS[COMP_CWORD]}"
     prev="\${COMP_WORDS[COMP_CWORD-1]}"
 
-    commands="auth upload download ls search info stat tree usage df mkdir cp star unstar starred trash versions share rm mv sync verify workspace member whoami config completion uninstall upgrade"
-    global_flags="--json --quiet --debug --key --workspace --version --help --no-color --timeout"
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "${[...Object.keys(COMMANDS), ...spelled(GLOBALS)].join(" ")}" -- "$cur") )
+        return 0
+    fi
 
-    case "\${COMP_WORDS[1]}" in
-        auth)
-            COMPREPLY=( $(compgen -W "login logout --key --api --help" -- "$cur") )
-            return 0
-            ;;
-        upload)
-            if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--workspace -w --folder --recursive -r --parallel --version-of --json -j --help" -- "$cur") )
-            else
-                COMPREPLY=( $(compgen -f -- "$cur") )
-            fi
-            return 0
-            ;;
-        search)
-            COMPREPLY=( $(compgen -W "--workspace -w --type --page --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        info|stat|tree|usage|df)
-            COMPREPLY=( $(compgen -W "--workspace -w --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        mkdir|cp|star|unstar|starred)
-            COMPREPLY=( $(compgen -W "--workspace -w --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        trash)
-            COMPREPLY=( $(compgen -W "list restore empty --workspace -w --force -f --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        versions)
-            COMPREPLY=( $(compgen -W "restore --workspace -w --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        sync)
-            COMPREPLY=( $(compgen -W "add list status run watch stop allow-sensitive reset remove --mode --conflict --exclude --dry-run --allow-deletes --daemon --force -f --workspace -w --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        download)
-            COMPREPLY=( $(compgen -W "--output -o --recursive -r --zip --connections -c --force -f --workspace -w --key -k --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        ls)
-            COMPREPLY=( $(compgen -W "--workspace -w --folder --query --page --sort --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        share)
-            COMPREPLY=( $(compgen -W "list revoke email bundle --password --expires --lock --email --message --workspace -w --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        rm)
-            COMPREPLY=( $(compgen -W "--permanent --force -f --json -j --help" -- "$cur") )
-            return 0
-            ;;
-        mv)
-            COMPREPLY=( $(compgen -W "--json -j --help" -- "$cur") )
-            return 0
-            ;;
-        workspace)
-            if [[ "\${COMP_WORDS[2]}" == "" ]] || [[ $COMP_CWORD -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "list use create delete --help" -- "$cur") )
-            else
-                case "\${COMP_WORDS[2]}" in
-                    create) COMPREPLY=( $(compgen -W "--name --json -j --help" -- "$cur") ) ;;
-                    delete) COMPREPLY=( $(compgen -W "--force -f --json -j --help" -- "$cur") ) ;;
-                    list)   COMPREPLY=( $(compgen -W "--json -j --help" -- "$cur") ) ;;
-                esac
-            fi
-            return 0
-            ;;
-        member)
-            if [[ "\${COMP_WORDS[2]}" == "" ]] || [[ $COMP_CWORD -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "list roles invite --help" -- "$cur") )
-            else
-                case "\${COMP_WORDS[2]}" in
-                    list|roles) COMPREPLY=( $(compgen -W "--workspace -w --json -j --help" -- "$cur") ) ;;
-                    invite) COMPREPLY=( $(compgen -W "--workspace -w --email --role --json -j --help" -- "$cur") ) ;;
-                esac
-            fi
-            return 0
-            ;;
-        whoami)
-            COMPREPLY=( $(compgen -W "--json -j --help" -- "$cur") )
-            return 0
-            ;;
-        config)
-            if [[ "\${COMP_WORDS[2]}" == "" ]] || [[ $COMP_CWORD -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "get set path --help" -- "$cur") )
-            else
-                case "\${COMP_WORDS[2]}" in
-                    get|set) COMPREPLY=( $(compgen -W "api_base default_workspace" -- "$cur") ) ;;
-                esac
-            fi
-            return 0
-            ;;
-        completion)
-            COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
-            return 0
-            ;;
-        uninstall|upgrade)
-            COMPREPLY=( $(compgen -W "--force -f --help" -- "$cur") )
-            return 0
-            ;;
+    case "$prev" in
+${values.join("\n")}
     esac
 
-    if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "$global_flags" -- "$cur") )
-    else
-        COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
-    fi
+    case "\${COMP_WORDS[1]}" in
+${cases.join("\n")}
+    esac
 }
 complete -F _dosya_completions dosya`;
+}
 
-const ZSH_COMPLETION = `#compdef dosya
+function zshScript(): string {
+    const specs = (flags: readonly string[], command?: Command): string[] => flags.flatMap(name => {
+        const { about, values, path } = FLAGS[name];
+        const value = !VALUE_FLAGS.has(name) ? "" : `:${name}:${values ? `(${values.join(" ")})` : path ? "_files" : ""}`;
+        return spelled([name], command).map(form => `'${name === "exclude" ? "*" : ""}${form}[${about}]${value}'`);
+    });
+    const lines = (list: string[], indent: string) => list.map(spec => `${indent}${spec}`).join(" \\\n");
+    const cases = Object.entries(COMMANDS).map(([name, command]) => {
+        const list = specs([...(command.flags ?? []), ...GLOBALS], command);
+        const first = [...Object.keys(command.subs ?? {}), ...(command.words?.[""] ?? [])];
+        if (first.length > 0) list.push(`'1:${command.subs ? "subcommand" : name}:(${first.join(" ")})'`);
+        const after = [...new Set(Object.values(command.subs ? command.words ?? {} : {}).flat())];
+        if (after.length > 0) list.push(`'2:key:(${after.join(" ")})'`);
+        list.push(command.files ? "'*:file:_files'" : "'*:target:'");
+        return `                ${name})\n                    _arguments \\\n${lines(list, "                        ")}\n                    ;;`;
+    });
+    return `#compdef dosya
 # dosya zsh completion
 
 _dosya() {
     local -a commands
     commands=(
-        'auth:Authenticate with API key'
-        'upload:Upload a file or folder'
-        'download:Download a file (or --zip many)'
-        'ls:List files in workspace'
-        'search:Search files, folders and shares'
-        'info:Show file metadata'
-        'stat:Show file metadata'
-        'tree:Print the folder tree'
-        'usage:Show storage usage and quota'
-        'df:Show storage usage and quota'
-        'mkdir:Create a folder'
-        'cp:Copy a file into a folder'
-        'star:Add to favourites'
-        'unstar:Remove from favourites'
-        'starred:List favourites'
-        'trash:Manage the trash'
-        'versions:List or restore file versions'
-        'share:Create and manage share links'
-        'rm:Delete files or folders'
-        'mv:Move or rename files or folders'
-        'sync:Bidirectional folder sync'
-        'verify:Check a local folder is safely on dosya'
-        'workspace:Manage workspaces'
-        'member:Manage workspace members'
-        'whoami:Show current user info'
-        'config:Manage CLI configuration'
-        'completion:Generate shell completion'
-        'uninstall:Remove dosya CLI and config'
-        'upgrade:Upgrade to the latest version'
+${Object.entries(COMMANDS).map(([name, { about }]) => `        '${name}:${about}'`).join("\n")}
     )
 
     _arguments -C \\
-        '--json[Output as JSON]' \\
-        '--quiet[Suppress non-essential output]' \\
-        '--debug[Verbose diagnostic output]' \\
-        '--key[API key override]:key' \\
-        '--workspace[Workspace ID]:id' \\
-        '--version[Show version]' \\
-        '--help[Show help]' \\
-        '--no-color[Disable colors]' \\
-        '--timeout[Request timeout in seconds]:seconds' \\
-        '1:command:->command' \\
-        '*::arg:->args'
+${lines([...specs(GLOBALS), "'1:command:->command'", "'*::arg:->args'"], "        ")}
 
     case $state in
         command)
@@ -193,276 +233,46 @@ _dosya() {
             ;;
         args)
             case $words[1] in
-                auth)
-                    _arguments '1:subcommand:(login logout)'
-                    ;;
-                upload)
-                    _arguments \\
-                        '--workspace[Workspace ID]:id' \\
-                        '-w[Workspace ID]:id' \\
-                        '--folder[Folder ID]:id' \\
-                        '--recursive[Upload recursively]' \\
-                        '-r[Upload recursively]' \\
-                        '--parallel[Concurrent uploads]:count' \\
-                        '--version-of[Upload as a new version of a file]:file' \\
-                        '--json[Output as JSON]' \\
-                        '*:file:_files'
-                    ;;
-                download)
-                    _arguments \\
-                        '--output[Output path]:path:_files' \\
-                        '-o[Output path]:path:_files' \\
-                        '--recursive[Download a whole folder tree]' \\
-                        '-r[Download a whole folder tree]' \\
-                        '--zip[Download several files as a zip]' \\
-                        '--connections[Parallel connections]:count' \\
-                        '-c[Parallel connections]:count' \\
-                        '--force[Overwrite existing file]' \\
-                        '-f[Overwrite existing file]' \\
-                        '--workspace[Workspace ID]:id' \\
-                        '--json[Output as JSON]' \\
-                        '*:file'
-                    ;;
-                ls)
-                    _arguments \\
-                        '--workspace[Workspace ID]:id' \\
-                        '-w[Workspace ID]:id' \\
-                        '--folder[Folder ID]:id' \\
-                        '--query[Filter by name]:text' \\
-                        '--page[Page number]:number' \\
-                        '--sort[Sort order]:(newest oldest largest smallest)' \\
-                        '--json[Output as JSON]' \\
-                        '1:workspace_id'
-                    ;;
-                share)
-                    _arguments \\
-                        '1:subcommand or file:(list revoke email bundle)' \\
-                        '--password[Password]:password' \\
-                        '--expires[Expiration]:days' \\
-                        '--lock[Lock mode]:mode:(none view_only full_lock)' \\
-                        '--email[Recipient email]:email' \\
-                        '--message[Message]:message' \\
-                        '--workspace[Workspace ID]:id' \\
-                        '--json[Output as JSON]'
-                    ;;
-                search)
-                    _arguments \\
-                        '--workspace[Workspace ID]:id' \\
-                        '-w[Workspace ID]:id' \\
-                        '--type[Filter kind]:kind:(documents images videos)' \\
-                        '--page[Page number]:number' \\
-                        '--json[Output as JSON]' \\
-                        '1:query'
-                    ;;
-                sync)
-                    _arguments \\
-                        '1:subcommand:(add list status run watch stop allow-sensitive reset remove)' \\
-                        '--mode[Sync mode]:mode:(two-way push push-safe pull pull-safe)' \\
-                        '--conflict[Conflict strategy]:strategy:(last-write-wins keep-both)' \\
-                        '--exclude[Ignore glob]:glob' \\
-                        '--dry-run[Plan without transferring]' \\
-                        '--allow-deletes[Apply deletions the safety check held back]' \\
-                        '--daemon[Run in the background]' \\
-                        '--force[Skip confirmation]' \\
-                        '--json[Output as JSON]'
-                    ;;
-                trash)
-                    _arguments '1:subcommand:(list restore empty)' \\
-                        '--workspace[Workspace ID]:id' \\
-                        '--force[Skip confirmation]' \\
-                        '--json[Output as JSON]'
-                    ;;
-                versions)
-                    _arguments '1:subcommand or file:(restore)' \\
-                        '--workspace[Workspace ID]:id' \\
-                        '--json[Output as JSON]'
-                    ;;
-                info|stat|tree|usage|df|mkdir|cp|star|unstar|starred)
-                    _arguments \\
-                        '--workspace[Workspace ID]:id' \\
-                        '-w[Workspace ID]:id' \\
-                        '--json[Output as JSON]' \\
-                        '*:target'
-                    ;;
-                rm)
-                    _arguments \\
-                        '--permanent[Permanent delete]' \\
-                        '--force[Skip confirmation]' \\
-                        '-f[Skip confirmation]' \\
-                        '--json[Output as JSON]' \\
-                        '1:file_id'
-                    ;;
-                mv)
-                    _arguments \\
-                        '--json[Output as JSON]' \\
-                        '1:file_id' \\
-                        '2:target'
-                    ;;
-                workspace)
-                    _arguments '1:subcommand:(list use create delete)' \\
-                        '--name[Workspace name]:name' \\
-                        '--force[Skip confirmation]' \\
-                        '-f[Skip confirmation]' \\
-                        '--json[Output as JSON]'
-                    ;;
-                member)
-                    _arguments '1:subcommand:(list roles invite)' \\
-                        '--workspace[Workspace ID]:id' \\
-                        '-w[Workspace ID]:id' \\
-                        '--email[Email]:email' \\
-                        '--role[Role]:role:(Member Admin Viewer)' \\
-                        '--json[Output as JSON]'
-                    ;;
-                config)
-                    _arguments '1:subcommand:(get set path)' \\
-                        '2:key:(api_base default_workspace)'
-                    ;;
-                completion)
-                    _arguments '1:shell:(bash zsh fish)'
-                    ;;
-                uninstall|upgrade)
-                    _arguments '--force[Skip confirmation / force upgrade]' '-f[Skip confirmation / force upgrade]'
-                    ;;
+${cases.join("\n")}
             esac
             ;;
     esac
 }
 
 _dosya`;
+}
 
-const FISH_COMPLETION = `# dosya fish completion
+function fishScript(): string {
+    const flagLine = (name: string, when: string, command?: Command): string => {
+        const { about, values, path } = FLAGS[name];
+        const short = shortOf(name, command);
+        const value = !VALUE_FLAGS.has(name) ? "" : values ? ` -x -a '${values.join(" ")}'` : path ? " -rF" : " -x";
+        return `complete -c dosya${when} -l ${name}${short ? ` -s ${short}` : ""}${value} -d '${about}'`;
+    };
+    const commands = Object.entries(COMMANDS).map(([name, command]) => {
+        const seen = `__fish_seen_subcommand_from ${name}`;
+        const subs = Object.keys(command.subs ?? {});
+        const out = [`# ${name}`, `complete -c dosya -n '__fish_use_subcommand' -a '${name}' -d '${command.about}'`];
+        for (const [sub, about] of Object.entries(command.subs ?? {})) {
+            out.push(`complete -c dosya -n '${seen}; and not __fish_seen_subcommand_from ${subs.join(" ")}' -a '${sub}' -d '${about}'`);
+        }
+        for (const [sub, words] of Object.entries(command.words ?? {})) {
+            out.push(`complete -c dosya -n '${seen}${sub ? `; and __fish_seen_subcommand_from ${sub}` : ""}' -a '${words.join(" ")}'`);
+        }
+        for (const flag of command.flags ?? []) out.push(flagLine(flag, ` -n '${seen}'`, command));
+        if (command.files) out.push(`complete -c dosya -n '${seen}' -F`);
+        return out.join("\n");
+    });
+    return `# dosya fish completion
 
 # Disable file completions by default
 complete -c dosya -f
 
-# Top-level commands
-complete -c dosya -n '__fish_use_subcommand' -a 'auth' -d 'Authenticate with API key'
-complete -c dosya -n '__fish_use_subcommand' -a 'upload' -d 'Upload a file or folder'
-complete -c dosya -n '__fish_use_subcommand' -a 'download' -d 'Download a file by ID'
-complete -c dosya -n '__fish_use_subcommand' -a 'ls' -d 'List files in workspace'
-complete -c dosya -n '__fish_use_subcommand' -a 'search' -d 'Search files, folders and shares'
-complete -c dosya -n '__fish_use_subcommand' -a 'info' -d 'Show file metadata'
-complete -c dosya -n '__fish_use_subcommand' -a 'stat' -d 'Show file metadata'
-complete -c dosya -n '__fish_use_subcommand' -a 'tree' -d 'Print the folder tree'
-complete -c dosya -n '__fish_use_subcommand' -a 'usage' -d 'Show storage usage and quota'
-complete -c dosya -n '__fish_use_subcommand' -a 'df' -d 'Show storage usage and quota'
-complete -c dosya -n '__fish_use_subcommand' -a 'mkdir' -d 'Create a folder'
-complete -c dosya -n '__fish_use_subcommand' -a 'cp' -d 'Copy a file into a folder'
-complete -c dosya -n '__fish_use_subcommand' -a 'star' -d 'Add to favourites'
-complete -c dosya -n '__fish_use_subcommand' -a 'unstar' -d 'Remove from favourites'
-complete -c dosya -n '__fish_use_subcommand' -a 'starred' -d 'List favourites'
-complete -c dosya -n '__fish_use_subcommand' -a 'trash' -d 'Manage the trash'
-complete -c dosya -n '__fish_use_subcommand' -a 'versions' -d 'List or restore file versions'
-complete -c dosya -n '__fish_use_subcommand' -a 'share' -d 'Create and manage share links'
-complete -c dosya -n '__fish_use_subcommand' -a 'rm' -d 'Delete files or folders'
-complete -c dosya -n '__fish_use_subcommand' -a 'mv' -d 'Move or rename files or folders'
-complete -c dosya -n '__fish_use_subcommand' -a 'sync' -d 'Bidirectional folder sync'
-complete -c dosya -n '__fish_use_subcommand' -a 'verify' -d 'Check a local folder is safely on dosya'
-complete -c dosya -n '__fish_use_subcommand' -a 'workspace' -d 'Manage workspaces'
-complete -c dosya -n '__fish_use_subcommand' -a 'member' -d 'Manage workspace members'
-complete -c dosya -n '__fish_use_subcommand' -a 'whoami' -d 'Show current user info'
-complete -c dosya -n '__fish_use_subcommand' -a 'config' -d 'Manage CLI configuration'
-complete -c dosya -n '__fish_use_subcommand' -a 'completion' -d 'Generate shell completion'
-complete -c dosya -n '__fish_use_subcommand' -a 'uninstall' -d 'Remove dosya CLI and config'
-complete -c dosya -n '__fish_use_subcommand' -a 'upgrade' -d 'Upgrade to the latest version'
-
 # Global flags
-complete -c dosya -l json -s j -d 'Output as JSON'
-complete -c dosya -l quiet -s q -d 'Suppress non-essential output'
-complete -c dosya -l debug -d 'Verbose diagnostic output'
-complete -c dosya -l key -s k -x -d 'API key override'
-complete -c dosya -l version -s v -d 'Show version'
-complete -c dosya -l help -s h -d 'Show help'
-complete -c dosya -l no-color -d 'Disable colors'
-complete -c dosya -l timeout -x -d 'Request timeout (seconds)'
+${GLOBALS.map(flag => flagLine(flag, "")).join("\n")}
 
-# auth subcommands
-complete -c dosya -n '__fish_seen_subcommand_from auth' -a 'login' -d 'Authenticate with API key'
-complete -c dosya -n '__fish_seen_subcommand_from auth' -a 'logout' -d 'Clear stored credentials'
-complete -c dosya -n '__fish_seen_subcommand_from auth; and __fish_seen_subcommand_from login' -l key -x -d 'API key'
-complete -c dosya -n '__fish_seen_subcommand_from auth; and __fish_seen_subcommand_from login' -l api -x -d 'API base URL'
-
-# upload flags
-complete -c dosya -n '__fish_seen_subcommand_from upload' -l workspace -s w -x -d 'Workspace ID'
-complete -c dosya -n '__fish_seen_subcommand_from upload' -l folder -x -d 'Folder ID'
-complete -c dosya -n '__fish_seen_subcommand_from upload' -l recursive -s r -d 'Upload recursively'
-complete -c dosya -n '__fish_seen_subcommand_from upload' -l parallel -x -d 'Concurrent uploads'
-complete -c dosya -n '__fish_seen_subcommand_from upload' -F
-
-# download flags
-complete -c dosya -n '__fish_seen_subcommand_from download' -l output -s o -rF -d 'Output path'
-complete -c dosya -n '__fish_seen_subcommand_from download' -l connections -s c -x -d 'Parallel connections'
-complete -c dosya -n '__fish_seen_subcommand_from download' -l force -s f -d 'Overwrite existing file'
-
-# ls flags
-complete -c dosya -n '__fish_seen_subcommand_from ls' -l workspace -s w -x -d 'Workspace ID'
-complete -c dosya -n '__fish_seen_subcommand_from ls' -l folder -x -d 'Folder ID'
-complete -c dosya -n '__fish_seen_subcommand_from ls' -l page -x -d 'Page number'
-complete -c dosya -n '__fish_seen_subcommand_from ls' -l sort -x -a 'newest oldest largest smallest' -d 'Sort order'
-
-# share flags
-complete -c dosya -n '__fish_seen_subcommand_from share' -l password -x -d 'Password'
-complete -c dosya -n '__fish_seen_subcommand_from share' -l expires -x -d 'Expiration (days)'
-complete -c dosya -n '__fish_seen_subcommand_from share' -l lock -x -a 'none view_only full_lock' -d 'Lock mode'
-
-# rm flags
-complete -c dosya -n '__fish_seen_subcommand_from rm' -l permanent -d 'Permanent delete'
-complete -c dosya -n '__fish_seen_subcommand_from rm' -l force -s f -d 'Skip confirmation'
-
-# workspace subcommands
-complete -c dosya -n '__fish_seen_subcommand_from workspace; and not __fish_seen_subcommand_from list use create delete' -a 'list' -d 'List workspaces'
-complete -c dosya -n '__fish_seen_subcommand_from workspace; and not __fish_seen_subcommand_from list use create delete' -a 'use' -d 'Set the default workspace'
-complete -c dosya -n '__fish_seen_subcommand_from workspace; and not __fish_seen_subcommand_from list use create delete' -a 'create' -d 'Create workspace'
-complete -c dosya -n '__fish_seen_subcommand_from workspace; and not __fish_seen_subcommand_from list use create delete' -a 'delete' -d 'Delete workspace'
-complete -c dosya -n '__fish_seen_subcommand_from workspace; and __fish_seen_subcommand_from create' -l name -x -d 'Workspace name'
-complete -c dosya -n '__fish_seen_subcommand_from workspace; and __fish_seen_subcommand_from delete' -l force -s f -d 'Skip confirmation'
-
-# member subcommands
-complete -c dosya -n '__fish_seen_subcommand_from member; and not __fish_seen_subcommand_from list roles invite' -a 'list' -d 'List members'
-complete -c dosya -n '__fish_seen_subcommand_from member; and not __fish_seen_subcommand_from list roles invite' -a 'roles' -d 'List roles'
-complete -c dosya -n '__fish_seen_subcommand_from member; and not __fish_seen_subcommand_from list roles invite' -a 'invite' -d 'Invite member'
-complete -c dosya -n '__fish_seen_subcommand_from member' -l workspace -s w -x -d 'Workspace ID'
-complete -c dosya -n '__fish_seen_subcommand_from member; and __fish_seen_subcommand_from invite' -l email -x -d 'Email address'
-complete -c dosya -n '__fish_seen_subcommand_from member; and __fish_seen_subcommand_from invite' -l role -x -a 'Member Admin Viewer' -d 'Role'
-
-# config subcommands
-complete -c dosya -n '__fish_seen_subcommand_from config; and not __fish_seen_subcommand_from get set path' -a 'get' -d 'Get config value'
-complete -c dosya -n '__fish_seen_subcommand_from config; and not __fish_seen_subcommand_from get set path' -a 'set' -d 'Set config value'
-complete -c dosya -n '__fish_seen_subcommand_from config; and not __fish_seen_subcommand_from get set path' -a 'path' -d 'Show config path'
-complete -c dosya -n '__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set' -a 'api_base default_workspace'
-
-# completion subcommands
-complete -c dosya -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish' -d 'Shell type'
-
-# search flags
-complete -c dosya -n '__fish_seen_subcommand_from search' -l workspace -s w -x -d 'Workspace ID'
-complete -c dosya -n '__fish_seen_subcommand_from search' -l type -x -a 'documents images videos' -d 'Filter kind'
-
-# sync subcommands + flags
-complete -c dosya -n '__fish_seen_subcommand_from sync; and not __fish_seen_subcommand_from add list status run watch stop allow-sensitive reset remove' -a 'add list status run watch stop allow-sensitive reset remove' -d 'Sync action'
-complete -c dosya -n '__fish_seen_subcommand_from sync' -l mode -x -a 'two-way push push-safe pull pull-safe' -d 'Sync mode'
-complete -c dosya -n '__fish_seen_subcommand_from sync' -l conflict -x -a 'last-write-wins keep-both' -d 'Conflict strategy'
-complete -c dosya -n '__fish_seen_subcommand_from sync' -l exclude -x -d 'Ignore glob'
-complete -c dosya -n '__fish_seen_subcommand_from sync' -l dry-run -d 'Plan without transferring'
-complete -c dosya -n '__fish_seen_subcommand_from sync' -l allow-deletes -d 'Apply deletions the safety check held back'
-complete -c dosya -n '__fish_seen_subcommand_from sync' -l daemon -d 'Run in the background'
-
-# trash / versions subcommands
-complete -c dosya -n '__fish_seen_subcommand_from trash; and not __fish_seen_subcommand_from list restore empty' -a 'list restore empty' -d 'Trash action'
-complete -c dosya -n '__fish_seen_subcommand_from versions; and not __fish_seen_subcommand_from restore' -a 'restore' -d 'Restore a version'
-
-# download --zip / --recursive
-complete -c dosya -n '__fish_seen_subcommand_from download' -l zip -d 'Download several files as a zip'
-complete -c dosya -n '__fish_seen_subcommand_from download' -l recursive -s r -d 'Download a whole folder tree'
-
-# ls --query
-complete -c dosya -n '__fish_seen_subcommand_from ls' -l query -x -d 'Filter by name'
-
-# upload --version-of
-complete -c dosya -n '__fish_seen_subcommand_from upload' -l version-of -x -d 'Upload as a new version of a file'
-
-# uninstall / upgrade flags
-complete -c dosya -n '__fish_seen_subcommand_from uninstall upgrade' -l force -s f -d 'Skip confirmation'`;
+${commands.join("\n\n")}`;
+}
 
 export function completion(args: string[], flags: Record<string, string>): void {
     if (flags.help !== undefined) { completionHelp(); return; }
@@ -474,13 +284,13 @@ export function completion(args: string[], flags: Record<string, string>): void 
 
     switch (shell) {
         case "bash":
-            console.log(BASH_COMPLETION);
+            console.log(bashScript());
             break;
         case "zsh":
-            console.log(ZSH_COMPLETION);
+            console.log(zshScript());
             break;
         case "fish":
-            console.log(FISH_COMPLETION);
+            console.log(fishScript());
             break;
         default:
             fatal(`Unsupported shell: ${shell}. Supported: bash, zsh, fish`, EXIT.USAGE);

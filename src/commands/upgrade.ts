@@ -1,10 +1,11 @@
-import { existsSync, renameSync, unlinkSync, copyFileSync, openSync, writeSync, fchmodSync, closeSync } from "fs";
+import { existsSync, renameSync, unlinkSync, copyFileSync, openSync, writeSync, fchmodSync, fsyncSync, closeSync } from "fs";
 import { randomInt } from "crypto";
 import pkg from "../../package.json";
 import { loadConfig, resolveApiBase } from "../config";
 import { isCompiledBinary } from "../runtime";
 import { log, warn, fatal, EXIT } from "../output";
 import { isTrustedUpgradeBase, isDowngrade, isValidChecksum, TRUSTED_UPGRADE_ORIGIN } from "./upgrade-policy";
+import { installedProgram, isRefused, removeLeftovers, replaceProgram, REFUSED } from "./windows-program";
 
 const HELP = `Upgrade the dosya CLI to the latest version.
 
@@ -61,7 +62,8 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
     }
 
     const currentVersion = pkg.version;
-    const binaryPath = process.execPath;
+    const onWindows = process.platform === "win32";
+    const binaryPath = onWindows ? installedProgram(process.execPath) : process.execPath;
     const platform = getPlatform();
     const apiBase = resolveApiBase(await loadConfig()).replace(/\/$/, "");
 
@@ -87,6 +89,8 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
             `--allow-custom-host means you are trusting that host to replace ${binaryPath}.`,
         );
     }
+
+    if (onWindows) removeLeftovers(binaryPath); // the program an earlier upgrade could only move away
 
     log(`Current version: ${currentVersion}`);
     log("Checking for updates...");
@@ -185,12 +189,16 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
             }
         }
 
-        try {
-            renameSync(tmpPath, binaryPath);
-        } catch {
-            // rename may fail across filesystems, try copy
-            copyFileSync(tmpPath, binaryPath);
-            unlinkSync(tmpPath);
+        if (onWindows) {
+            replaceProgram(binaryPath, tmpPath);
+        } else {
+            try {
+                renameSync(tmpPath, binaryPath);
+            } catch {
+                // rename may fail across filesystems, try copy
+                copyFileSync(tmpPath, binaryPath);
+                unlinkSync(tmpPath);
+            }
         }
     } catch (err) {
         if (tmpPath && existsSync(tmpPath)) {
@@ -198,6 +206,15 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
         }
 
         const msg = (err as Error).message;
+        if (onWindows && isRefused(err)) {
+            fatal(
+                `Could not replace ${binaryPath}. ${REFUSED} The version you have still works.\n` +
+                `  Try again in a minute. If that does not help, open a terminal with "Run as administrator"\n` +
+                `  and run: dosya upgrade`,
+                EXIT.ERROR,
+            );
+        }
+        if (onWindows) fatal(`Upgrade failed: ${msg}`, EXIT.ERROR);
         if (msg.includes("permission") || msg.includes("EACCES") || msg.includes("EPERM")) {
             fatal(`Permission denied writing to ${binaryPath}. Try: sudo dosya upgrade`, EXIT.ERROR);
         }
@@ -210,10 +227,10 @@ export async function upgrade(flags: Record<string, string>): Promise<void> {
 /**
  * Write the new binary beside the old one under a fresh random name, created
  * with O_EXCL so a planted file or symlink at that name is refused rather
- * than followed (ct_cHla: the fixed "<binary>.tmp" name let anyone who can
- * write the install directory point it at another file, which upgrade then
- * overwrote and made 0755, also under sudo). The mode is set on the open
- * descriptor, never by path. Returns the temp path, ready to rename.
+ * than followed (the fixed "<binary>.tmp" name let anyone who can write the
+ * install directory point it at another file, which upgrade then overwrote
+ * and made 0755, also under sudo). The mode is set on the open descriptor,
+ * never by path. Returns the temp path, ready to rename.
  */
 export function writeNewBinaryTemp(binaryPath: string, bytes: Uint8Array): string {
     const tmpPath = `${binaryPath}.${process.pid}${randomInt(1_000_000_000)}.tmp`;
@@ -222,6 +239,8 @@ export function writeNewBinaryTemp(binaryPath: string, bytes: Uint8Array): strin
         let off = 0;
         while (off < bytes.length) off += writeSync(fd, bytes, off, bytes.length - off);
         fchmodSync(fd, 0o755);
+        // The old program makes way for it there, so a power cut must not find it half written.
+        if (process.platform === "win32") fsyncSync(fd);
     } catch (err) {
         closeSync(fd);
         try { unlinkSync(tmpPath); } catch {}

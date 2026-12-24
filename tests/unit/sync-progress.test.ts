@@ -12,6 +12,10 @@ describe("formatDuration", () => {
 });
 
 describe("formatTransfer", () => {
+    it("rounds a slow speed", () => {
+        expect(formatTransfer("uploading", 1, 2, 400, 800, 3030)).toContain("132 B/s");
+    });
+
     it("degrades to a bare count when sizes are unknown", () => {
         expect(formatTransfer("uploading", 3, 10, 0, 0, 0)).toBe("uploading 3/10…");
     });

@@ -57,7 +57,8 @@ function resolveParams(opts?: ChunkOptions): ResolvedParams {
     return { min, avg, max, maskS, maskL };
 }
 
-function sha256(buf: Uint8Array): string {
+/** The name of a block: the SHA-256 of its bytes. */
+export function chunkBytesHash(buf: Uint8Array): string {
     return new Bun.CryptoHasher("sha256").update(buf).digest("hex");
 }
 
@@ -79,7 +80,7 @@ export function chunkBuffer(buf: Uint8Array, opts?: ChunkOptions): Chunk[] {
             const mask = len < avg ? maskS : maskL;
             if ((fp & mask) === 0) { end = i + 1; break; }
         }
-        chunks.push({ offset: start, size: end - start, hash: sha256(buf.subarray(start, end)) });
+        chunks.push({ offset: start, size: end - start, hash: chunkBytesHash(buf.subarray(start, end)) });
         start = end;
     }
     return chunks;

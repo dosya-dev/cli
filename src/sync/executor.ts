@@ -1,20 +1,24 @@
 import { join, dirname, basename } from "path";
-import { mkdirSync, renameSync, rmSync, existsSync, lstatSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
+import { nameWithTag } from "../file-name";
+import { mkdirSync, renameSync, rmSync, existsSync, lstatSync, readdirSync, realpathSync, openSync, fstatSync, closeSync, constants as fsConstants } from "fs";
 import { stat } from "fs/promises";
 import { loadConfig } from "../config";
 import { debug } from "../output";
-import { SyncRemote, ChangedAfterUploadError, remoteFolderPaths, DEFAULT_SYNC_PARALLEL, UPLOAD_STREAM_THRESHOLD, type UploadItem } from "./remote";
+import { CalledOffError, isVersionConflict } from "../client";
+import { SyncRemote, ChangedAfterUploadError, remoteFolderPaths, DEFAULT_SYNC_PARALLEL, UPLOAD_STREAM_THRESHOLD, type UploadItem, type UploadResult } from "./remote";
 import { resolveRealWithinRoot, landsInExcluded, unsafeLocalPathReason } from "./safe-path";
-import { pinDestination, checkPinnedDestination, downloadIntoPinned, renameWithinPinned } from "./pinned-dest";
-import { pairExcludes } from "./config";
-import { sensitiveSyncPathReason, sensitiveRefusalMessage } from "./sensitive-sync";
+import { pinDestination, checkPinnedDestination, downloadIntoPinned, renameWithinPinned, type PinnedDestination } from "./pinned-dest";
+import { diskKey, pairExcludes } from "./config";
+import { sensitiveMoveReason, sensitiveSyncPathReason, sensitiveRefusalMessage } from "./sensitive-sync";
 import { isPermanentSyncError, PERMANENT_HINT, type RefusedAction } from "./permanent";
 import { DELTA_MAX_BYTES } from "./chunker";
 import { Semaphore } from "../semaphore";
 import { StallTimer } from "../stall";
+import { trueSize } from "../body-length";
 import { sha256File } from "./hash";
 import { pinSource, refuseSource, unpinSource } from "../pinned-source";
-import type { RemoteFile, SyncAction, SyncPair, SyncProgressFn } from "./types";
+import { DownloadLinks } from "./download-links";
+import type { LocalStamp, RemoteFile, SyncAction, SyncFileRecord, SyncPair, SyncProgressFn } from "./types";
 import type { FolderNode } from "../resolver";
 
 /**
@@ -38,12 +42,16 @@ function resolveParallel(raw: string | undefined): number {
  * What actually happened this cycle, with the server's authoritative metadata
  * for every successful transfer. The engine builds the next "last synced"
  * state from this instead of re-scanning + re-fetching a full snapshot.
+ *
+ * `local` of an upload is the file as it was just before its bytes were read:
+ * a change made while it was sent still counts as one on the next run.
  */
 export interface SyncResults {
-    uploadedNew: { relPath: string; fileId: string; name: string; folderId: string | null; size: number; updatedAt: number | null; version: number }[];
-    uploadedVersion: { remoteId: string; size: number; updatedAt: number | null; version: number }[];
-    /** Successful downloads (incl. keep-both conflict pulls), local side statted post-write. */
-    downloaded: { remoteId: string; relPath: string; mtimeMs: number; size: number }[];
+    uploadedNew: { relPath: string; fileId: string; name: string; folderId: string | null; size: number; updatedAt: number | null; version: number; local: LocalStamp }[];
+    uploadedVersion: { remoteId: string; localPath: string; size: number; updatedAt: number | null; version: number; local: LocalStamp }[];
+    /** Successful downloads (incl. keep-both conflict pulls): where each one landed, statted post-write. */
+    /** `sizesMayDiffer`: whole, although the listed size is another one (see trueSize). */
+    downloaded: { remoteId: string; localPath: string; mtimeMs: number; size: number; sizesMayDiffer?: true }[];
     movedLocal: { remoteId: string; fromPath: string; toPath: string }[];
     deletedRemoteIds: string[];
     /** remoteIds whose action failed - their previous state record is carried forward so the action retries. */
@@ -105,11 +113,7 @@ function parentOf(relPath: string): string {
 export function conflictedCopyName(relPath: string, tag = "conflicted copy"): string {
     const slash = relPath.lastIndexOf("/");
     const dir = slash === -1 ? "" : relPath.slice(0, slash + 1);
-    const base = slash === -1 ? relPath : relPath.slice(slash + 1);
-    const dot = base.lastIndexOf(".");
-    const name = dot > 0 ? base.slice(0, dot) : base;
-    const ext = dot > 0 ? base.slice(dot) : "";
-    return `${dir}${name} (${tag})${ext}`;
+    return dir + nameWithTag(relPath.slice(slash + 1), tag);
 }
 
 /** A conflicted-copy path under `root` that doesn't already exist. */
@@ -124,11 +128,12 @@ function uniqueConflictPath(root: string, relPath: string): string {
 }
 
 /**
- * True when the regular file at `full` is not the one a download-update was
- * planned against (see SyncAction `expectLocal`). Nothing there, or something
- * that is not a regular file, is not a mismatch this check handles.
+ * True when the regular file at `full` is not the one a download-update or a
+ * delete-local was planned against (see SyncAction `expectLocal`). Nothing
+ * there, or something that is not a regular file, is not a mismatch this
+ * check handles.
  */
-export function localNoLongerMatches(full: string, expect: { size: number; mtimeMs: number }): boolean {
+export function localNoLongerMatches(full: string, expect: LocalStamp): boolean {
     let st;
     try {
         st = lstatSync(full);
@@ -137,6 +142,48 @@ export function localNoLongerMatches(full: string, expect: { size: number; mtime
     }
     if (!st.isFile()) return false;
     return st.size !== expect.size || st.mtimeMs !== expect.mtimeMs;
+}
+
+/** The local file as it is right now. */
+async function stampLocal(full: string): Promise<LocalStamp> {
+    const st = await stat(full);
+    return { size: st.size, mtimeMs: st.mtimeMs };
+}
+
+/**
+ * True when something other than a regular file (a folder, a link, a socket)
+ * is at `full`. Sync only ever plans for regular files, so whatever took a
+ * file's place since the scan is never deleted, moved or replaced.
+ */
+function isNotAFile(full: string): boolean {
+    try {
+        return !lstatSync(full).isFile();
+    } catch {
+        return false; // nothing there
+    }
+}
+
+const notAFileMessage = (relPath: string) =>
+    `refused: a folder or link is at ${relPath} on this computer now, not the file this run looked at. It was left as it is.`;
+
+/**
+ * True when a regular file is at `relPath` under `root`, spelled exactly like
+ * that. The names are read from the folders: on a disk that folds upper and
+ * lower case `a.txt` also opens the `A.txt` it was renamed to, and that
+ * rename must still remove the old name on the server.
+ */
+function localFileIsBack(root: string, relPath: string): boolean {
+    try {
+        if (!lstatSync(join(root, relPath)).isFile()) return false;
+        let dir = root;
+        for (const seg of relPath.split("/")) {
+            if (!readdirSync(dir).includes(seg)) return false;
+            dir = join(dir, seg);
+        }
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -241,9 +288,48 @@ export function occupiedByOtherFile(from: string, to: string): boolean {
     }
 }
 
+/** The name `wanted` has in the folder `dir` on a disk that folds case: the entry it opens, which may be spelled another way. */
+function nameOnDisk(dir: string, wanted: string): string {
+    try {
+        // Quick, for a folder with many entries.
+        if (basename(realpathSync.native(join(dir, wanted))) === wanted) return wanted;
+    } catch {
+        return wanted; // not there
+    }
+    const names = readdirSync(dir);
+    if (names.includes(wanted)) return wanted;
+    return names.find(n => n.normalize("NFC") !== wanted.normalize("NFC") && diskKey(n, true) === diskKey(wanted, true)
+        && !occupiedByOtherFile(join(dir, n), join(dir, wanted))) ?? wanted;
+}
+
+/** `relPath` below `root`, its folders spelled as they are on disk. */
+function pathOnDisk(root: string, relPath: string): string {
+    const parts = relPath.split("/");
+    const name = parts.pop()!;
+    return join(parts.reduce((dir, part) => join(dir, nameOnDisk(dir, part)), root), name);
+}
+
+/**
+ * Give each folder of `folder` (root-relative) the upper and lower case it is
+ * written with. On a disk that folds case, moving a file from `Photos/a.txt`
+ * to `photos/a.txt` leaves the folder's own name as it was. The next scan then
+ * found `Photos/a.txt` again: the file counted as deleted under one name and
+ * as new under the other. Throws when the folder cannot be renamed.
+ */
+export function spellFolders(root: string, folder: string): void {
+    if (folder === "") return;
+    folder.split("/").reduce((dir, part) => {
+        const now = nameOnDisk(dir, part);
+        if (now !== part) renameSync(join(dir, now), join(dir, part));
+        return join(dir, part);
+    }, root);
+}
+
+const sizeOf = (res: Response, listed: number | undefined) => (listed === undefined ? undefined : trueSize(listed, res));
+
 /**
  * Check a finished download against what the listing said the server holds,
- * before it replaces anything: the size always, and the SHA-256 when the
+ * before it replaces anything: the size (see trueSize), and the SHA-256 when the
  * server has one. Throws on a mismatch, so the caller drops the temp file and
  * the local file stays as it was. A short or wrong body (a cut connection
  * that still ended cleanly, a cache serving something else) used to be
@@ -313,10 +399,12 @@ export async function applyActions(
     folders: FolderNode[],
     onProgress?: SyncProgressFn,
     remoteFiles?: Map<string, RemoteFile>,
+    records?: Record<string, SyncFileRecord>,
+    over?: () => boolean,
 ): Promise<ApplyResult> {
     const pinned = pinUploadSources(pair.local, actions);
     try {
-        return await applyActionsPinned(remote, pair, actions, folders, onProgress, remoteFiles);
+        return await applyActionsPinned(remote, pair, actions, folders, onProgress, remoteFiles, records, over);
     } finally {
         for (const p of pinned) unpinSource(p);
     }
@@ -330,7 +418,12 @@ async function applyActionsPinned(
     onProgress?: SyncProgressFn,
     /** The listing the actions were planned from: sizes and hashes to check downloads against. */
     remoteFiles?: Map<string, RemoteFile>,
+    /** The last-synced records by remoteId, for a deletion that does not carry `expectLocal`. */
+    records?: Record<string, SyncFileRecord>,
+    /** The pair was removed or changed: nothing more is carried out (see CycleOptions). */
+    over?: () => boolean,
 ): Promise<ApplyResult> {
+    const stopIfOver = () => { if (over?.()) throw new CalledOffError(); };
     const failures: SyncFailure[] = [];
     let applied = 0;
     let conflicts = actions.filter(a => a.kind === "conflict").length;
@@ -375,6 +468,11 @@ async function applyActionsPinned(
             return true;
         }
         return false;
+    };
+    /** Keep the local file at the pinned target as a conflicted copy, so a download can take its place. */
+    const keepAsConflictedCopy = (pin: PinnedDestination, relPath: string): void => {
+        renameWithinPinned(pin, pin.target, join(pin.dir, basename(uniqueConflictPath(root, relPath))));
+        conflicts++;
     };
     const folderCache = new Map<string, string>(remoteFolderPaths(folders, pair.remoteFolderId));
     const cfg = await loadConfig();
@@ -436,6 +534,18 @@ async function applyActionsPinned(
         catch (err) { debug(`sync: folder prewarm failed (${(err as Error).message}); falling back to lazy create`); }
     }
 
+    // The tracked id behind each new upload, when it has one: a file whose
+    // remote record vanished from the listing. Its failure must keep the
+    // record (results.failedRemoteIds), or the next run takes the file for a
+    // new one. See buildRecords in ./engine.ts.
+    const trackedIdByRel = new Map<string, string>();
+    for (const a of actions) if (a.kind === "upload-new" && a.remoteId) trackedIdByRel.set(a.relPath, a.remoteId);
+    const failNew = (relPath: string, err: unknown) => {
+        const id = trackedIdByRel.get(relPath);
+        if (id) results.failedRemoteIds.push(id);
+        fail("upload-new", relPath, err);
+    };
+
     // 1) New uploads - resolve parent folders serially (so idempotent folder
     //    creation can't race the shared cache), then stat files in bounded-
     //    parallel batches. A 100k-file first backup must not block the event
@@ -477,17 +587,17 @@ async function applyActionsPinned(
             const folderId = await ensureRemoteFolder(remote, pair.remoteFolderId, folderCache, parentPath);
             prepared.push({ relPath: a.relPath, full: join(root, a.localPath), name: basename(a.relPath), folderId });
         } catch (err) {
-            fail("upload-new", a.relPath, err);
+            failNew(a.relPath, err);
         }
     }
-    const uploadItems: UploadItem[] = [];
+    const uploadItems: (UploadItem & { local: LocalStamp })[] = [];
     for (let i = 0; i < prepared.length; i += STAT_BATCH) {
         await Promise.all(prepared.slice(i, i + STAT_BATCH).map(async p => {
             try {
-                const size = (await stat(p.full)).size;
-                uploadItems.push({ relPath: p.relPath, name: p.name, size, folderId: p.folderId, localPath: p.full });
+                const local = await stampLocal(p.full);
+                uploadItems.push({ relPath: p.relPath, name: p.name, size: local.size, folderId: p.folderId, localPath: p.full, local });
             } catch (err) {
-                failures.push({ action: `upload-new ${p.relPath}`, path: p.relPath, error: (err as Error).message });
+                failNew(p.relPath, err);
             }
         }));
     }
@@ -506,18 +616,6 @@ async function applyActionsPinned(
     // resume) so we never buffer a big file into RAM or lose progress mid-file.
     const smallNew = uploadItems.filter(i => i.size <= UPLOAD_STREAM_THRESHOLD);
     const largeNew = uploadItems.filter(i => i.size > UPLOAD_STREAM_THRESHOLD);
-
-    // The tracked id behind each new upload, when it has one: a file whose
-    // remote record vanished from the listing. Its failure must keep the
-    // record (results.failedRemoteIds), or the next run deletes the local
-    // copy as "deleted on the server". See buildStateFromResults.
-    const trackedIdByRel = new Map<string, string>();
-    for (const a of actions) if (a.kind === "upload-new" && a.remoteId) trackedIdByRel.set(a.relPath, a.remoteId);
-    const failNew = (relPath: string, err: Error) => {
-        const id = trackedIdByRel.get(relPath);
-        if (id) results.failedRemoteIds.push(id);
-        fail("upload-new", relPath, err);
-    };
 
     if (smallNew.length > 0) {
         try {
@@ -550,13 +648,14 @@ async function applyActionsPinned(
                 },
             });
             applied += r.committed;
-            results.uploadedNew.push(...r.files);
+            const localOf = new Map(smallNew.map(i => [i.relPath, i.local]));
+            for (const f of r.files) results.uploadedNew.push({ ...f, local: localOf.get(f.relPath)! });
             debug(`sync: uploaded ${r.committed} new file(s)`);
         } catch (err) {
             // A refused manifest refuses every file in it (the role may not
             // upload here at all), so each path is recorded, not just the batch.
             if (isPermanentSyncError(err)) {
-                for (const item of smallNew) failNew(item.relPath, err as Error);
+                for (const item of smallNew) failNew(item.relPath, err);
             } else {
                 for (const item of smallNew) {
                     const id = trackedIdByRel.get(item.relPath);
@@ -572,10 +671,14 @@ async function applyActionsPinned(
     }
     // Large new files: stream each via upload/init, bounded by the same pool.
     await Promise.all(largeNew.map(item => sessionSem.run(async () => {
+        const landed = (up: UploadResult) => results.uploadedNew.push({
+            relPath: item.relPath, fileId: up.fileId, name: item.name, folderId: item.folderId,
+            size: up.size, updatedAt: up.updatedAt, version: up.version, local: item.local,
+        });
         try {
             const mime = Bun.file(item.localPath).type || "application/octet-stream";
             const up = await remote.uploadViaInit(item.localPath, item.name, item.size, mime, item.folderId, null);
-            results.uploadedNew.push({ relPath: item.relPath, fileId: up.fileId, name: item.name, folderId: item.folderId, size: up.size, updatedAt: up.updatedAt, version: up.version });
+            landed(up);
             applied++;
             upDone++; upBytes += item.size; reportUp();
         } catch (err) {
@@ -586,62 +689,80 @@ async function applyActionsPinned(
             // Not failNew: the tracked id it would keep is superseded by the
             // new file's, and keeping both would pair one local file twice.
             if (err instanceof ChangedAfterUploadError) {
-                const up = err.result;
-                results.uploadedNew.push({ relPath: item.relPath, fileId: up.fileId, name: item.name, folderId: item.folderId, size: up.size, updatedAt: up.updatedAt, version: up.version });
+                landed(err.result);
                 fail("upload-new", item.relPath, err);
                 return;
             }
-            failNew(item.relPath, err as Error);
+            failNew(item.relPath, err);
         }
     })));
 
     // 2) Version uploads for changed files (delta when enabled + under the cap).
     //    Resolve folders/sizes serially (avoids concurrent folder-create races),
     //    then transfer concurrently.
-    const updates: { relPath: string; full: string; size: number; mime: string; name: string; remoteId: string; folderId: string | null }[] = [];
+    stopIfOver();
+    const updates: { relPath: string; localPath: string; full: string; local: LocalStamp; mime: string; name: string; remoteId: string; folderId: string | null }[] = [];
     for (const a of actions) {
         if (a.kind !== "upload-update") continue;
         try {
             const full = join(root, a.localPath);
-            const size = (await stat(full)).size;
+            const local = await stampLocal(full);
             const mime = Bun.file(full).type || "application/octet-stream";
             const name = basename(a.relPath);
             const folderId = await ensureRemoteFolder(remote, pair.remoteFolderId, folderCache, parentOf(a.relPath));
-            updates.push({ relPath: a.relPath, full, size, mime, name, remoteId: a.remoteId!, folderId });
+            updates.push({ relPath: a.relPath, localPath: a.localPath, full, local, mime, name, remoteId: a.remoteId!, folderId });
         } catch (err) {
             fail("upload-update", a.relPath, err);
         }
     }
     await Promise.all(updates.map(u => sessionSem.run(async () => {
+        const size = u.local.size;
+        // The version this run compared the file with. A colleague may have
+        // saved the next one since. A push replaces that all the same.
+        const madeFrom = pair.syncMode === "two-way" ? remoteFiles?.get(u.remoteId)?.version : undefined;
+        const landed = (up: UploadResult) => results.uploadedVersion.push({
+            remoteId: u.remoteId, localPath: u.localPath, size: up.size, updatedAt: up.updatedAt, version: up.version, local: u.local,
+        });
         try {
-            const up = (deltaEnabled && u.size > 0 && u.size <= DELTA_MAX_BYTES)
-                ? await remote.uploadDelta(u.full, u.name, u.size, u.mime, u.remoteId, u.folderId)
-                : await remote.uploadVersion(u.full, u.name, u.size, u.mime, u.remoteId, u.folderId);
-            results.uploadedVersion.push({ remoteId: u.remoteId, size: up.size, updatedAt: up.updatedAt, version: up.version });
+            const up = (deltaEnabled && size > 0 && size <= DELTA_MAX_BYTES)
+                ? await remote.uploadDelta(u.full, u.name, size, u.mime, u.remoteId, u.folderId, madeFrom)
+                : await remote.uploadVersion(u.full, u.name, size, u.mime, u.remoteId, u.folderId, madeFrom);
+            landed(up);
             applied++;
-            upDone++; upBytes += u.size; reportUp();
+            upDone++; upBytes += size; reportUp();
         } catch (err) {
             if (err instanceof ChangedAfterUploadError) {
                 // A version landed, but the file changed while it was sent.
-                // Record the server's new version against the scan's local
-                // identity: the next run sees the local change and uploads
-                // it, where carrying the old record forward would read as
-                // "both sides changed" and could conflict with our own upload.
-                const up = err.result;
-                results.uploadedVersion.push({ remoteId: u.remoteId, size: up.size, updatedAt: up.updatedAt, version: up.version });
+                // Record the server's new version against the file as it was
+                // before: the next run sees the local change and uploads it,
+                // where carrying the old record forward would read as "both
+                // sides changed" and could conflict with our own upload.
+                landed(err.result);
             } else {
                 results.failedRemoteIds.push(u.remoteId);
+            }
+            if (isVersionConflict(err)) {
+                failures.push({
+                    action: `upload-update ${u.relPath}`, path: u.relPath, pending: true,
+                    error: "not uploaded: a newer version was saved on dosya during this run. Nothing was replaced; the next run compares the two.",
+                });
+                return;
             }
             fail("upload-update", u.relPath, err);
         }
     })));
 
-    // 3) Downloads (new + updated).
-    const downloads = actions.filter(a => a.kind === "download-new" || a.kind === "download-update") as Extract<SyncAction, { kind: "download-new" | "download-update" }>[];
-    if (downloads.length > 0) {
+    // 3) Downloads (new + updated). Those that take a path another local file
+    //    still has wait until the moves below have freed it.
+    type Download = Extract<SyncAction, { kind: "download-new" | "download-update" }>;
+    const allDownloads = actions.filter((a): a is Download => a.kind === "download-new" || a.kind === "download-update");
+    /** Moves the sensitive-path guard refused: old path -> where the server has the file. */
+    const refusedMoves = new Map<string, string>();
+    const runDownloads = async (downloads: Download[]): Promise<void> => {
+        if (downloads.length === 0) return;
+        stopIfOver();
         try {
-            const urls = await remote.downloadUrls(downloads.map(a => a.remoteId));
-            const byId = new Map(urls.map(u => [u.fileId, u]));
+            const links = await DownloadLinks.sign(remote, downloads.map(a => a.remoteId));
             await Promise.all(downloads.map(a => sem.run(async () => {
                 const full = resolveRealWithinRoot(root, a.localPath);
                 if (!full) {
@@ -656,7 +777,12 @@ async function applyActionsPinned(
                 // not ours to replace - refuse instead of renaming over it.
                 if (a.kind === "download-new" && existsSync(full)) {
                     results.failedRemoteIds.push(a.remoteId);
-                    failures.push({ action: `download ${a.relPath}`, path: a.relPath, error: `refused: a local file already exists at ${a.localPath} and is not part of this sync (ignored or differs only by case)` });
+                    const refusedTo = refusedMoves.get(a.localPath);
+                    failures.push(refusedTo !== undefined
+                        ? { action: `download ${a.relPath}`, path: a.relPath, pending: true, error: `not downloaded: ${a.localPath} on this computer is ${refusedTo} on dosya now, and it was not moved there. As long as it has this name here, the new ${a.relPath} is left out.` }
+                        : a.afterMoves
+                        ? { action: `download ${a.relPath}`, path: a.relPath, pending: true, error: `not downloaded yet: the file that has the name ${a.localPath} on this computer could not be moved in this run. The next run tries again.` }
+                        : { action: `download ${a.relPath}`, path: a.relPath, error: `refused: a local file already exists at ${a.localPath} and is not part of this sync (ignored or differs only by case)` });
                     return;
                 }
                 // The excludes only ever saw the remote's spelling of the path.
@@ -676,14 +802,12 @@ async function applyActionsPinned(
                 // Abort only a transfer that stopped, never a slow one (see ../stall.ts).
                 const stall = new StallTimer();
                 try {
-                    const u = byId.get(a.remoteId);
-                    if (!u) throw new Error("no download url returned");
                     // Pin the destination folder before the fetch (see
                     // pinned-dest.ts): a folder swapped for a symlink while
                     // the body streams fails this file instead of writing
                     // through the link to somewhere outside the root.
-                    const pin = pinDestination(root, full);
-                    const res = await fetch(u.url, { signal: stall.signal });
+                    const pin = pinDestination(root, pathOnDisk(root, a.localPath));
+                    const res = await links.open(a.remoteId, stall.signal, () => stall.touch());
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
                     // Stream into a fresh exclusive temp file: an existing file
                     // or symlink at the temp name is never truncated or written
@@ -692,28 +816,32 @@ async function applyActionsPinned(
                     tmp = await downloadIntoPinned(res, pin, () => stall.touch());
                     stall.clear();
                     const rf = remoteFiles?.get(a.remoteId);
-                    await verifyDownload(tmp, { size: rf?.size ?? a.size, contentHash: rf?.contentHash });
+                    const listed = rf?.size ?? a.size;
+                    const size = sizeOf(res, listed);
+                    await verifyDownload(tmp, { size, contentHash: rf?.contentHash });
                     checkPinnedDestination(pin);
                     // The no-clobber check again, on the folder that was
                     // pinned: a file that appeared during the fetch is not ours.
                     if (a.kind === "download-new" && existsSync(pin.target)) {
                         throw new Error(`refused: a local file appeared at ${a.localPath} during the download and is not part of this sync`);
                     }
+                    if (isNotAFile(pin.target)) throw new Error(notAFileMessage(a.localPath));
                     // An update replaces only the file it was planned for.
                     // Anything else now at the path (edited since the scan,
                     // or a different file altogether) is kept as a
                     // conflicted copy, never written over.
-                    if (a.kind === "download-update" && a.expectLocal && localNoLongerMatches(pin.target, a.expectLocal)) {
-                        renameWithinPinned(pin, pin.target, join(pin.dir, basename(uniqueConflictPath(root, a.localPath))));
-                        conflicts++;
+                    if (a.kind === "download-update" && a.neverCompared && existsSync(pin.target)) {
+                        if (await sha256File(pin.target) !== await sha256File(tmp)) keepAsConflictedCopy(pin, a.localPath);
+                    } else if (a.kind === "download-update" && a.expectLocal && localNoLongerMatches(pin.target, a.expectLocal)) {
+                        keepAsConflictedCopy(pin, a.localPath);
                         debug(`sync: ${a.localPath} is not the file the plan saw; kept it as a conflicted copy`);
                     }
                     renameWithinPinned(pin, tmp);
                     tmp = null;
                     const st = await stat(pin.target); // local truth for the state record
-                    results.downloaded.push({ remoteId: a.remoteId, relPath: a.relPath, mtimeMs: st.mtimeMs, size: st.size });
+                    results.downloaded.push({ remoteId: a.remoteId, localPath: a.localPath, mtimeMs: st.mtimeMs, size: st.size, ...(size === listed ? {} : { sizesMayDiffer: true as const }) });
                     applied++;
-                    downDone++; downBytes += a.size ?? u.size ?? 0; reportDown();
+                    downDone++; downBytes += a.size ?? links.size(a.remoteId) ?? 0; reportDown();
                 } catch (err) {
                     stall.clear();
                     // Don't leak a half-written temp file on failure.
@@ -726,15 +854,17 @@ async function applyActionsPinned(
             for (const a of downloads) results.failedRemoteIds.push(a.remoteId);
             for (const a of downloads) failures.push({ action: `download ${a.relPath}`, path: a.relPath, error: (err as Error).message });
         }
-    }
+    };
+    await runDownloads(allDownloads.filter(a => !a.afterMoves));
 
     // 3b) Conflicts (keep-both): preserve the local copy under a new name, then
     //     pull the remote version to the original path. Both survive, and the
     //     conflicted copy uploads on the next cycle - nothing is frozen or lost.
     const conflictActions = actions.filter(a => a.kind === "conflict") as Extract<SyncAction, { kind: "conflict" }>[];
     if (conflictActions.length > 0) {
-        const pull: { remoteId: string; relPath: string; size?: number }[] = [];
+        const pull: { remoteId: string; relPath: string; size?: number; renamed: boolean }[] = [];
         for (const a of conflictActions) {
+            stopIfOver();
             // The local copy to keep. Usually the conflicting path itself; for
             // a file the server renamed while it was edited here, the old path.
             const keepPath = a.localPath ?? a.relPath;
@@ -748,18 +878,25 @@ async function applyActionsPinned(
                 // Checked before the local copy is renamed aside: a refused
                 // pull must leave the local file exactly where it is.
                 if (refusedAsSensitive("conflict", a.relPath, a.remoteId, [a.relPath])) continue;
+                if (isNotAFile(orig)) throw new Error(notAFileMessage(keepPath));
+                // The planner saw the new name free. A file there now is one
+                // this sync does not know, so it is never replaced (the same
+                // rule as download-new and move-local).
+                const renamed = keepPath !== a.relPath;
+                if (renamed && occupiedByOtherFile(orig, join(root, a.relPath))) {
+                    throw new Error(`refused: ${a.relPath} already exists locally and is not part of this sync`);
+                }
                 if (existsSync(orig)) {
                     renameSync(orig, uniqueConflictPath(root, keepPath));
                 }
-                pull.push({ remoteId: a.remoteId, relPath: a.relPath, size: a.remoteSize });
+                pull.push({ remoteId: a.remoteId, relPath: a.relPath, size: a.remoteSize, renamed });
             } catch (err) {
                 results.failedRemoteIds.push(a.remoteId);
                 failures.push({ action: `conflict ${a.relPath}`, path: a.relPath, error: (err as Error).message });
             }
         }
         try {
-            const urls = await remote.downloadUrls(pull.map(p => p.remoteId));
-            const byId = new Map(urls.map(u => [u.fileId, u]));
+            const links = await DownloadLinks.sign(remote, pull.map(p => p.remoteId));
             await Promise.all(pull.map(p => sem.run(async () => {
                 const full = resolveRealWithinRoot(root, p.relPath);
                 if (!full) {
@@ -775,22 +912,31 @@ async function applyActionsPinned(
                 let tmp: string | null = null;
                 const stall = new StallTimer();
                 try {
-                    const u = byId.get(p.remoteId);
-                    if (!u) throw new Error("no download url returned");
                     // Pinned like the downloads above (see pinned-dest.ts).
-                    const pin = pinDestination(root, full);
-                    const res = await fetch(u.url, { signal: stall.signal });
+                    const pin = pinDestination(root, pathOnDisk(root, p.relPath));
+                    const res = await links.open(p.remoteId, stall.signal, () => stall.touch());
                     if (!res.ok) throw new Error(`download HTTP ${res.status}`);
                     tmp = await downloadIntoPinned(res, pin, () => stall.touch());
                     stall.clear();
                     const rf = remoteFiles?.get(p.remoteId);
-                    await verifyDownload(tmp, { size: rf?.size ?? p.size, contentHash: rf?.contentHash });
+                    const listed = rf?.size ?? p.size;
+                    const size = sizeOf(res, listed);
+                    await verifyDownload(tmp, { size, contentHash: rf?.contentHash });
+                    // The local copy was renamed aside before the fetch, so a
+                    // file here now was saved during it (an editor that still
+                    // had the document open). It is the newest local version:
+                    // keep it as well, never write over it.
+                    if (isNotAFile(pin.target)) throw new Error(notAFileMessage(p.relPath));
+                    if (existsSync(pin.target)) {
+                        if (p.renamed) throw new Error(`refused: a local file appeared at ${p.relPath} during the download and is not part of this sync`);
+                        keepAsConflictedCopy(pin, p.relPath);
+                    }
                     renameWithinPinned(pin, tmp);
                     tmp = null;
                     const st = await stat(pin.target);
-                    results.downloaded.push({ remoteId: p.remoteId, relPath: p.relPath, mtimeMs: st.mtimeMs, size: st.size });
+                    results.downloaded.push({ remoteId: p.remoteId, localPath: p.relPath, mtimeMs: st.mtimeMs, size: st.size, ...(size === listed ? {} : { sizesMayDiffer: true as const }) });
                     applied++;
-                    downDone++; downBytes += p.size ?? u.size ?? 0; reportDown();
+                    downDone++; downBytes += p.size ?? links.size(p.remoteId) ?? 0; reportDown();
                 } catch (err) {
                     stall.clear();
                     if (tmp) try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
@@ -812,8 +958,11 @@ async function applyActionsPinned(
     //    never fetched (or the local edit never uploaded). Both halves are
     //    left for the next run, which plans them again from the old record.
     const transferFailed = new Set(results.failedRemoteIds);
+    /** Folders whose spelling was looked at. */
+    const spelled = new Set<string>();
     for (const a of actions) {
         if (a.kind !== "move-local") continue;
+        stopIfOver();
         if (transferFailed.has(a.remoteId)) {
             debug(`sync: not moving ${a.fromPath} -> ${a.toPath}: its content transfer failed this run`);
             continue;
@@ -837,7 +986,13 @@ async function applyActionsPinned(
             }
             // A server rename must not move a local file onto a sensitive
             // name either: `notes.txt` renamed to `.bashrc` is the same plant.
-            if (refusedAsSensitive("move-local", a.fromPath, a.remoteId, [a.toPath])) continue;
+            // One that only moves along with its folder is let through.
+            if (sensitiveMoveReason(root, a.fromPath, a.toPath) !== null
+                && refusedAsSensitive("move-local", a.fromPath, a.remoteId, [a.toPath])) {
+                refusedMoves.set(a.fromPath, a.toPath);
+                continue;
+            }
+            if (isNotAFile(from)) throw new Error(notAFileMessage(a.fromPath));
             // Never rename over a different file. The planner only checks its
             // own scan, which leaves out ignored files and compares paths by
             // exact case, so a remote rename to `SECRET.TXT` reached here with
@@ -850,6 +1005,9 @@ async function applyActionsPinned(
                 continue;
             }
             mkdirSync(dirname(to), { recursive: true });
+            const folder = parentOf(a.toPath);
+            if (!spelled.has(folder)) spellFolders(root, folder);
+            spelled.add(folder);
             renameSync(from, to);
             results.movedLocal.push({ remoteId: a.remoteId, fromPath: a.fromPath, toPath: a.toPath });
             applied++;
@@ -858,15 +1016,58 @@ async function applyActionsPinned(
             failures.push({ action: `move-local ${a.fromPath}`, path: a.fromPath, error: (err as Error).message });
         }
     }
+    await runDownloads(allDownloads.filter(a => a.afterMoves));
+    // What was fetched is in the folder that was here. It takes dosya's
+    // spelling when nothing is written into it any more.
+    for (const { remoteId, localPath } of results.downloaded) {
+        const folder = parentOf(remoteFiles?.get(remoteId)?.relPath ?? localPath);
+        if (spelled.has(folder)) continue;
+        spelled.add(folder);
+        try {
+            spellFolders(root, folder);
+        } catch (err) {
+            failures.push({ action: `rename-folder ${folder}`, path: folder, error: `the folder is spelled another way on dosya, and could not be renamed here: ${(err as Error).message}` });
+        }
+    }
 
     // 5) Local deletions.
+    /** What becomes of a file that was edited in time to be kept: see the planner's "remote deleted" and its uploads above. */
+    const afterKept = (relPath: string): string => {
+        if (pair.syncMode === "pull") return "This pair only downloads, so your version stays on this computer only.";
+        const parent = parentOf(relPath);
+        if (parent !== "" && !folderCache.has(parent)) {
+            return "Its folder is gone from dosya too, so sync will not upload it there. Move it to another folder to upload it.";
+        }
+        for (const r of remoteFiles?.values() ?? []) {
+            if (r.relPath === relPath) return "Another file has this name on dosya now. Rename yours to upload it.";
+        }
+        return "The next run uploads your version.";
+    };
     for (const a of actions) {
         if (a.kind !== "delete-local") continue;
+        stopIfOver();
         try {
             const target = resolveRealWithinRoot(root, a.localPath);
             if (!target) {
                 results.failedRemoteIds.push(a.remoteId);
                 failures.push({ action: `delete-local ${a.localPath}`, path: a.localPath, error: `refused: ${unsafeLocalPathReason(a.localPath)} (${a.localPath})` });
+                continue;
+            }
+            // The plan is older than every transfer above, which can take
+            // hours. A file edited since is work that exists nowhere else, so
+            // it stays. The failed id keeps the old record: the next run then
+            // sees an edited file, not a deleted one, and uploads it.
+            const rec = records?.[a.remoteId];
+            const expect = a.expectLocal ?? (rec ? { size: rec.localSize, mtimeMs: rec.localMtimeMs } : null);
+            const replaced = isNotAFile(target);
+            if (replaced || (expect && localNoLongerMatches(target, expect))) {
+                results.failedRemoteIds.push(a.remoteId);
+                failures.push({
+                    action: `delete-local ${a.localPath}`, path: a.localPath, pending: true,
+                    error: replaced
+                        ? "kept, not deleted: a folder or link took this file's place on this computer during this run."
+                        : `kept, not deleted: it changed on this computer during this run. ${afterKept(a.localPath)}`,
+                });
                 continue;
             }
             rmSync(target, { force: true });
@@ -880,6 +1081,18 @@ async function applyActionsPinned(
     // 6) Remote deletions.
     for (const a of actions) {
         if (a.kind !== "delete-remote") continue;
+        stopIfOver();
+        // Planned because the local file was gone when this run looked. It is
+        // back (an editor that saves through a new file, a file moved away
+        // and back), so the server copy stays and the next run compares them.
+        if (localFileIsBack(root, a.relPath)) {
+            results.failedRemoteIds.push(a.remoteId);
+            failures.push({
+                action: `delete-remote ${a.relPath}`, path: a.relPath, pending: true,
+                error: "not deleted on dosya: the file is back on this computer. The next run compares the two.",
+            });
+            continue;
+        }
         try {
             await remote.deleteFile(a.remoteId);
             results.deletedRemoteIds.push(a.remoteId);

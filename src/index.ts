@@ -1,5 +1,6 @@
-import { setOutputFlags, EXIT, exitCodeFor, printFailure, jsonErrorBody } from "./output";
+import { setOutputFlags, EXIT, exitCodeFor, fatal, printFailure, jsonErrorBody } from "./output";
 import { parseArgs } from "./parse-args";
+import { argumentProblem } from "./arguments";
 import { setRequestTimeout, runCleanup } from "./runtime";
 import { MaintenanceError } from "./errors";
 import { warnIfDotenvSteers } from "./config";
@@ -35,7 +36,7 @@ Commands:
   verify <dir> <ref>   Check a local folder is safely on dosya (SHA-256)
   workspace list       List all workspaces
   workspace create     Create a new workspace
-  workspace delete     Delete a workspace
+  workspace delete     Show where to delete a workspace (web app only)
   member list          List workspace members
   member roles         List the workspace's roles
   member invite        Invite a member
@@ -69,7 +70,8 @@ Environment variables:
 Exit codes:
   0 success   1 error   2 usage   3 auth failure   4 network failure
   5 forbidden (your role may not do this)   6 partial (sync run / verify:
-  some files failed, are missing or differ)   75 paused for maintenance
+  some files failed, are missing, differ or could not be checked)
+  75 paused for maintenance
 
 Run 'dosya <command> --help' for command-specific help.
 
@@ -99,7 +101,8 @@ async function main(): Promise<void> {
         noColor: flags["no-color"] !== undefined || Boolean(process.env.NO_COLOR),
         json: flags.json !== undefined,
     });
-    setRequestTimeout(flags.timeout);
+    const timeoutProblem = flags.help === undefined ? setRequestTimeout(flags.timeout) : null;
+    if (timeoutProblem) fatal(timeoutProblem, EXIT.USAGE);
     // Running from source, Bun has already loaded cwd's .env into the
     // environment; say so when it names a variable that steers credentials.
     warnIfDotenvSteers();
@@ -112,6 +115,13 @@ async function main(): Promise<void> {
     if (args.length === 0) {
         console.log(HELP);
         return;
+    }
+
+    // Counted once, here, for every command: before anything is asked or sent.
+    // A run with --help only explains, whatever else is on the line.
+    if (flags.help === undefined) {
+        const problem = argumentProblem(args, flags);
+        if (problem) fatal(problem, EXIT.USAGE);
     }
 
     const [command, sub, ...rest] = args;

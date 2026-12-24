@@ -28,6 +28,9 @@ interface DashboardResponse {
         shared_externally: number;
         total_bytes: number;
         storage_cap_bytes: number;
+        /** What still fits, and what all workspaces of the account use together. An older server sends neither. */
+        storage_free_bytes?: number;
+        account_used_bytes?: number;
         plan: string;
     };
     storage_breakdown: { name: string; bytes: number }[];
@@ -71,6 +74,13 @@ export async function usage(flags: Record<string, string>): Promise<void> {
         log(`Plan:    ${s.plan}`);
         log(`Storage: ${formatBytes(used)} / ${formatBytes(cap)}  (${pct}%)`);
         log(`         ${bar(frac)}`);
+        const free = s.storage_free_bytes;
+        if (typeof free === "number") {
+            // All workspaces of an account share one storage, so there can be
+            // less room here than the line above suggests.
+            const shared = free < cap - used && (s.account_used_bytes ?? 0) > used;
+            log(`Free:    ${formatBytes(free)}${shared ? "  (other workspaces use the same storage)" : ""}`);
+        }
         log(`Files:   ${s.total_files}  (+${s.files_this_week} this week)`);
         log(`Shared:  ${s.shared_externally}`);
 

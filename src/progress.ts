@@ -72,11 +72,12 @@ export class ProgressBar {
         const remaining = speed > 0 && pct < 1 ? (this.total - this.current) / speed : 0;
 
         const pctStr = `${Math.round(pct * 100)}%`.padStart(4);
-        const sizeStr = `${formatBytes(this.current)}/${formatBytes(this.total)}`;
-        const speedStr = `${formatBytes(speed)}/s`;
-        const timeStr = pct >= 1 ? formatTime(elapsed) : `${formatTime(remaining)} left`;
-
-        const line = `${this.label} [${bar}] ${pctStr} | ${sizeStr} | ${speedStr} | ${timeStr}`;
+        let line = `${this.label} [${bar}] ${pctStr} | ${formatBytes(this.current)}/${formatBytes(this.total)}`;
+        // A small file is counted once it is stored; until then there is
+        // nothing to tell the speed or the time left from.
+        if (speed > 0) {
+            line += ` | ${formatBytes(Math.round(speed))}/s | ${pct >= 1 ? formatTime(elapsed) : `${formatTime(remaining)} left`}`;
+        }
         const cols = process.stderr.columns || 120;
         // Clamp so an over-long line never wraps and leaves stale rows behind
         const clamped = line.length > cols ? line.slice(0, cols) : line.padEnd(cols);
@@ -251,7 +252,7 @@ export class BatchProgress {
         const elapsed = (now - this.startTime) / 1000;
         const speed = elapsed > 0 ? transferred / elapsed : 0;
         if (speed > 0) {
-            line += ` | ${formatBytes(speed)}/s`;
+            line += ` | ${formatBytes(Math.round(speed))}/s`;
             if (pct < 1) {
                 line += ` | ${formatTime((this.totalBytes - transferred) / speed)} left`;
             }

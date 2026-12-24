@@ -21,7 +21,7 @@ export function formatTransfer(
     let line = `${verb} ${done}/${total} · ${formatBytes(bytes)} / ${formatBytes(totalBytes)}`;
     if (elapsedMs > 0 && bytes > 0) {
         const rate = bytes / (elapsedMs / 1000); // bytes/sec
-        line += ` · ${formatBytes(rate)}/s`;
+        line += ` · ${formatBytes(Math.round(rate))}/s`;
         const remain = totalBytes - bytes;
         if (rate > 0 && remain > 0) line += ` · ~${formatDuration(remain / rate)} left`;
     }

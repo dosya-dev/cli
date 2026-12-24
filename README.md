@@ -46,10 +46,14 @@ for anything scripted.
 Credentials are stored in `~/.dosya/config.json` (mode `0600`), or under
 `$XDG_CONFIG_HOME/dosya/` when that variable is set to an absolute path (a
 relative value is ignored, as the XDG spec says). A config directory inside the
-folder you run `dosya` from is refused, so a project you cloned cannot ship a
-config of its own or receive your key. The file holds the key in plain text -
-the same design `gh`, `aws` and `npm` use - so the CLI warns if its permissions
-ever loosen to let other users on the machine read it.
+folder you run `dosya` from, or anywhere in the project around that folder, is
+refused, so a project you cloned cannot ship a config of its own or receive your
+key. Running from your own home folder is fine, and so is keeping your own
+`~/.dosya` or `~/.config` in git or as a link. Which folder is your home is
+checked against the system's account record, because a project's environment file
+can change `HOME`. The file holds the key in plain text - the same design `gh`,
+`aws` and `npm` use - so the CLI warns if its permissions ever loosen to let
+other users on the machine read it.
 
 The API base URL defaults to `https://api.dosya.dev` and can be overridden with
 `DOSYA_API_BASE` or `dosya config set api_base <url>`. `dosya auth login` names
@@ -86,6 +90,15 @@ dosya rm reports/*.log
 dosya download --zip photos/*.jpg -o photos.zip
 ```
 
+A path that names more than one thing is refused: the command lists the ids and
+does nothing, and you use the id instead. A command that only takes files uses
+the file when a folder has the same name.
+
+`dosya mv report.pdf archive` moves the file into the folder `archive` when there
+is one at the top of the workspace, and renames it to `archive` when there is not.
+`mv` and `cp` work inside one workspace: to take a file to another one, download
+it and upload it there.
+
 ### File Operations
 
 ```bash
@@ -96,7 +109,7 @@ dosya ls [workspace_id]          # List files (--query to filter)
 dosya search <query>             # Search files, folders and shares
 dosya info <file>                # Show metadata without downloading (alias: stat)
 dosya tree [path]                # Print the folder tree
-dosya usage                      # Storage used / quota / plan (alias: df)
+dosya usage                      # Storage used / free / quota / plan (alias: df)
 dosya rm <target...>             # Delete files or folders (bulk)
 dosya mv <target...> <dest>      # Move or rename files or folders (bulk)
 dosya cp <file> <folder>         # Copy a file into a folder
@@ -120,16 +133,48 @@ dosya versions restore <file> 2  # Restore version 2 as a new version
 dosya upload new.pdf --version-of report.pdf   # Upload a new version
 ```
 
+What somebody restores while `trash empty` runs is left alone, or it is moved to
+the trash once more and put back; share links made in the meantime then have to
+be made again. This can fail when the trash is emptied twice at the same moment,
+by a second run or in the app: a restored item can then still be deleted for
+good. When the connection drops just then, a restored item may be left in the
+trash. The command then exits with an error and tells you how to restore the
+item; do that before you empty the trash again.
+
+`trash empty --json` counts restored items in `kept`, and in `put_back` those of
+them that were put back. `remaining` is what is still in the trash, or `null`
+when we could not read it once more. `locked_items_hidden: true`, also in
+`trash list --json`, says that there is more in the trash: items that were
+deleted from a locked folder are neither shown nor deleted until you unlock that
+folder in the web app.
+
 ### Sharing
 
 ```bash
-dosya share <file> --expires 7d --password secret   # Create a link
+dosya share <file> --expires 7d --password <secret> # Create a link
 dosya share list                                    # List the workspace's links
 dosya share revoke <link_id>                        # Revoke a link
 dosya share email <file> --email a@b.com            # Create a link and email it
 dosya share bundle a.pdf b.pdf --expires 14d        # Share several files as one link
 dosya download --zip a.pdf b.pdf -o bundle.zip      # Download several files as a zip
 ```
+
+`--password` (at least 8 characters), `--expires`, `--lock`, `--strip-metadata`
+and `--message` work with `share`, `share email` and `share bundle`. A flag that
+is empty, or that the command does not use, is refused with exit code `2` before
+a link is made. Only `--message` may be empty: the link then has no note.
+
+If the email to one of several addresses cannot be sent, `share email` names that
+address and exits with `1`. The link works all the same, so you can send it
+yourself. Do not run the command again: that makes a second link and emails
+everybody once more.
+
+If no answer comes back, the link may exist all the same, and with `share email`
+the emails may be sent. Check `dosya share list` before you run the command again.
+
+If no email can be sent at all, it prints the server's message and exits with
+`1`. When that message says that the link was left in place, `--json` has its
+`link_id` and `share_url`.
 
 ### Download Options
 
@@ -147,6 +192,15 @@ A download is written to `<file>.dosya-part` and only moved into place once it
 is complete and verified, so a failed or corrupt transfer never touches a file
 that is already there (even with `--force`). A transfer fails only when no data
 arrives for a minute; a slow connection that keeps delivering is never cut off.
+
+With `-o -` the program behind the pipe may take as long as it needs. A file or a
+zip that did not arrive whole ends with exit code 1, also when a part of it has
+already been written, so check it in a script (`set -o pipefail` in bash).
+
+`dosya download -r` exits 0 only when everything in the folder is here. What it could not bring is
+named: a folder that is locked on dosya, a name no disk can store, and a second file whose name is
+the same as another one's on this disk (`Report.txt` and `report.txt` on a Mac), which never
+replaces the first, `--force` or not.
 
 Downloaded content is verified against the origin's ETag (MD5, or the S3
 composite form for multipart objects), so silent corruption is caught rather
@@ -182,7 +236,11 @@ is cancelled. A change that touches only file metadata during the upload (a
 Finder tag, an indexer) does not stop it: the file is read again and the upload
 completes if its bytes are unchanged. Sidecars are never uploaded by `upload -r`.
 
-Smaller files use a single request, retried by reopening the stream.
+Smaller files are sent in one piece, and again from the start after an error on
+the server. Up to 8 MB that covers a lost connection too, and dosya recognises
+the repeat, so the file is not stored twice. `upload -r` sends small files many at
+a time; when the answer to such a group is lost, it looks at what dosya already
+holds and sends only the rest.
 
 ### Sync
 
@@ -202,10 +260,21 @@ dosya sync status                                # Tracked files, last sync, dae
 dosya sync remove <pair-id>                      # Stop syncing (files left in place)
 ```
 
+**When the background sync ends:** with `dosya sync stop`, `dosya auth logout` and
+`dosya uninstall`. One started with a key of its own (`--key` or `DOSYA_API_KEY`) goes on after a
+logout, which says so. A pair that is removed, or changed by removing and adding it again, is
+picked up by a running watch within about 15 seconds; there is no need to restart it. When the
+system cannot say whether the noted process is the sync, `dosya sync stop` names it and leaves it alone.
+
 **Deletion safety:** when a run would delete more than half of the tracked
 files, or a folder could not be read, the deletions are held back and reported.
 They stay pending (nothing is copied back) until you confirm them with
-`dosya sync run --allow-deletes` or restore the files.
+`dosya sync run <pair-id> --allow-deletes` or restore the files. A watch that runs while files
+still change deletes only what the run before it found missing too, so a long deletion is
+weighed as a whole.
+
+**A file that is written all the time** does not hold up a watch: it waits for a quiet moment,
+but 5 seconds at most, and longer each time (up to a minute) while the folder stays busy.
 
 **Modes:** `two-way` (default, mirror) · `push` (upload + mirror local deletions) ·
 `push-safe` (upload only, never delete on the cloud) · `pull` (download + mirror
@@ -214,15 +283,47 @@ cloud deletions) · `pull-safe` (download only, never delete locally).
 **Conflicts:** `--conflict last-write-wins` (default) keeps the newer side;
 `--conflict keep-both` preserves the local version as `<name> (conflicted copy).<ext>`
 and pulls the remote to the original name - both sides are kept, nothing is lost.
+A `pull` or `pull-safe` pair never uploads: an edit made here stays, every run names it
+(`local_changed_not_uploaded` in the JSON output, exit code 0), and when the file changes on
+dosya too, that version replaces yours; with `keep-both` yours is kept next to it. A file that was
+in the folder before the first pull and differs is always kept as a conflicted copy.
+When a file was deleted on dosya and another one uploaded under its name, an edit here
+that is not the newer side is kept as such a copy too, whatever the setting. A file that
+only got a new time (restored from a backup, copied) does not count as edited.
+Protected places (below) are the exception: their server version is not written here.
 A safety valve suppresses deletions when the local scan is incomplete or a
 suspicious mass-delete is detected.
+When somebody saves a newer version on dosya while a `two-way` run is uploading yours,
+nothing is replaced: the run says so (exit code 6), and the next one compares the two.
+
+**Protected places:** sync does not write files from the server that can run code or
+grant access on this computer (`.ssh/`, `.vscode/`, `.env`, the plugins of a notes
+vault): it names them, keeps the file that is here, and uploads your edit only when it
+is newer than the server's version. `dosya sync allow-sensitive <pair-id>` lets them
+through; with `last-write-wins` the server's newer version then replaces an edit here
+that was not uploaded.
 
 **Permission refusals:** an upload or delete the server refuses with a 403 is
-reported once and not retried by `sync watch` until the file changes locally;
-`dosya sync run` retries everything.
+reported once. `sync watch` tries it again after 6 hours or when the file changes
+locally; `dosya sync run` retries everything. A file whose deletion is refused stays
+on dosya and is not downloaded again.
+
+**Locked folders:** a folder that is locked on dosya is left alone on both sides until
+the lock is gone, and every run names it (`locked_folders` in the JSON output). Changes
+you make in it here wait until then, and the run ends with exit code 6.
 
 **Ignore rules:** pass `--exclude '<glob>'` (repeatable) when adding a pair, or drop
 a `.dosyaignore` file at the sync root (one glob per line, `#` comments allowed).
+A glob without a slash is a name at any depth (`node_modules`, `*.log`). One with a
+slash in front or in the middle is a path from the root (`/build`, `projects/archive`),
+and a slash at the end means folders only (`build/`). `**/` stands for any number of folders,
+none included (`src/**/test`). `!keep.log` makes an exception from
+the patterns above it; as in a `.gitignore`, nothing comes back from inside a folder that
+is ignored itself. `--exclude` counts after the file. Everything below a folder that
+matches is ignored too, on both sides (the CLI's own settings folder always is: it holds
+your API key); what was synced there before stays where it is,
+and the run that finds it ignored names it once. A pair whose ignore file can't be read
+does not run.
 
 **Block-level delta (opt-in):** by default an edited file re-uploads whole. Enable
 `dosya config set sync_delta true` and edits to files ≤ 64 MB upload only the
@@ -255,9 +356,16 @@ Results: identical, still hashing (dosya computes a file's hash shortly after
 it lands), same size only (dosya has no hash for that file), different, missing
 on dosya, and only on dosya. When files are still being hashed, verify waits
 for them up to `--hash-wait` seconds (default 120) before it reports; `--json`
-lists them under `hash_pending`. Exit code `6` when a file is
-missing or different; with `--strict`, also for size-only matches and files
-that exist only on dosya.
+lists them under `hash_pending`. A folder that is locked on dosya
+is listed as not checked; files here that lie in it, or `--strict`, make that a failure.
+Exit code `6` when a file is missing,
+different, only matched by size, or could not be checked (unreadable, over
+100 GB, nested too deep); with `--strict`, also for files that exist only on
+dosya and for symlinks and special files, which verify never follows.
+
+What was not checked is listed with the reason (`skipped` in `--json`), and so
+are the names an ignore rule left out, such as `.git` (`ignored`). Look at both
+before you delete the local folder.
 
 ### Workspace Management
 
@@ -265,8 +373,11 @@ that exist only on dosya.
 dosya workspace list             # List workspaces
 dosya workspace use <id>         # Set the default workspace
 dosya workspace create           # Create workspace
-dosya workspace delete <id>      # Delete workspace
 ```
+
+Deleting a workspace takes a code that we send by email, so it is done in the web
+app: switch to the workspace there, then open
+<https://app.dosya.dev/settings#section-danger>.
 
 ### Team
 
@@ -310,7 +421,7 @@ dosya whoami
 ```bash
 dosya mkdir releases/2026
 dosya upload ./dist --recursive --folder <folder_id>
-dosya share dist/app.zip --expires 7d --password hunter2
+dosya share dist/app.zip --expires 7d --password "correct-horse"
 # or bundle several files into one link:
 dosya share bundle dist/app.zip dist/notes.md --expires 14d
 ```
@@ -352,7 +463,7 @@ case $? in
   *) echo "backup failed" ;;
 esac
 
-# Weekly: prove it. Exit 6 lists what is missing or different.
+# Weekly: prove it. Exit 6 lists what is missing, different or could not be checked.
 dosya verify --pair <pair-id>
 ```
 
@@ -384,8 +495,12 @@ dosya versions restore report.pdf 2                     # roll back to v2
 # Every command supports --json; combine with jq and meaningful exit codes.
 ID=$(dosya upload build.tar.gz --json | jq -r '.file.id')
 dosya share "$ID" --json | jq -r '.link.url'
-dosya usage --json | jq '.stats | {used: .total_bytes, cap: .storage_cap_bytes}'
+dosya usage --json | jq '.stats | {used: .total_bytes, cap: .storage_cap_bytes, free: .storage_free_bytes}'
 ```
+
+An argument a command does not take, or an empty one where it changes something
+(`dosya rm "$OLD"` with `OLD` not set), stops it with exit code `2` before
+anything is done.
 
 ## Global Flags
 
@@ -407,15 +522,16 @@ dosya usage --json | jq '.stats | {used: .total_bytes, cap: .storage_cap_bytes}'
 |------|---------|
 | `0` | Success |
 | `1` | Runtime error (request failed, partial upload, incomplete download) |
-| `2` | Usage error (bad flag, missing argument) |
+| `2` | Usage error (bad flag, missing, empty or extra argument) |
 | `3` | Authentication failure (the key is invalid or expired) |
 | `4` | Network failure |
 | `5` | Forbidden (the key is valid, but your role may not do this) |
-| `6` | Partial: `sync run` left work undone (some files failed, deletions held back), or `verify` found files missing or different |
+| `6` | Partial: `sync run` left work undone (some files failed, deletions held back), or `verify` found files missing, different or impossible to check |
 | `75` | Paused for maintenance; nothing was changed, run it again later |
 
-A recursive upload exits non-zero if any file failed, so scripts can detect
-partial success.
+A recursive upload exits non-zero if any file failed, was refused by the
+workspace's upload rules, or sits in a folder that could not be read, so scripts
+can detect partial success. What was left out is reported on stderr.
 
 Commands that work target by target (`rm`, `mv`, `star`/`unstar`,
 `trash restore`, `trash empty`, `download -r`, `upload -r`) exit `75` when any

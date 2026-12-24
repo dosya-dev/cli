@@ -1,7 +1,7 @@
 import { fatal, EXIT } from "./output";
 
 /** Short flag aliases -> long flag names */
-const SHORT_FLAGS: Record<string, string> = {
+export const SHORT_FLAGS: Record<string, string> = {
     j: "json",
     q: "quiet",
     k: "key",
@@ -21,7 +21,7 @@ const SHORT_FLAGS: Record<string, string> = {
  * token - otherwise `dosya ls --json ws_abc` silently swallows the workspace
  * ID as the value of `--json`.
  */
-const VALUE_FLAGS = new Set([
+export const VALUE_FLAGS: ReadonlySet<string> = new Set([
     "api",
     "conflict",
     "connections",
@@ -80,6 +80,19 @@ const BOOLEAN_FLAGS = new Set([
     "zip",
 ]);
 
+/** Flags every command takes: the "Global flags" of the main help. */
+export const GLOBAL_FLAGS: ReadonlySet<string> = new Set([
+    "debug",
+    "help",
+    "json",
+    "key",
+    "no-color",
+    "quiet",
+    "timeout",
+    "version",
+    "workspace",
+]);
+
 /**
  * Value flags whose repeats accumulate instead of last-wins. `--exclude a
  * --exclude b` yields `multi.exclude === ["a", "b"]` (and `flags.exclude`
@@ -116,7 +129,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     /** Record a value flag, accumulating repeats for MULTI_FLAGS. */
     const setFlag = (key: string, value: string): void => {
         flags[key] = value;
-        if (MULTI_FLAGS.has(key) && value !== "") {
+        if (MULTI_FLAGS.has(key)) {
             (multi[key] ??= []).push(value);
         }
     };

@@ -3,18 +3,22 @@ import { requireAuth } from "../config";
 import { printTable, printJson, timeAgo, fatal, fatalError, log, EXIT } from "../output";
 import { formatBytes } from "@dosya-dev/shared";
 
+const KINDS = ["documents", "images", "videos"];
+
 const HELP = `Search files, folders, and shares on dosya.dev.
 
 Usage: dosya search <query> [flags]
 
 Flags:
   --workspace, -w <id>   Workspace to search (or set a default)
-  --type <kind>          Filter files by kind: documents, images, videos
+  --type <kind>          Show only files of one kind: documents, images, videos.
+                         It looks through one result page at a time.
   --page <n>             Result page (default: 1)
   --json, -j             Output as JSON
 
 Examples:
   dosya search invoice -w ws_abc123
+  dosya search annual report
   dosya search vacation --type images
   dosya search report.pdf --json`;
 
@@ -54,17 +58,21 @@ function matchesType(mime: string | null, kind: string): boolean {
     const m = mime ?? "";
     if (kind === "images") return m.startsWith("image/");
     if (kind === "videos") return m.startsWith("video/");
-    if (kind === "documents") return !m.startsWith("image/") && !m.startsWith("video/");
-    return true;
+    return !m.startsWith("image/") && !m.startsWith("video/");
 }
 
 export async function search(args: string[], flags: Record<string, string>): Promise<void> {
     if (flags.help !== undefined) { searchHelp(); return; }
 
+    if (flags.type !== undefined && !KINDS.includes(flags.type)) {
+        fatal(`--type takes ${KINDS.join(", ")}, not "${flags.type}".`, EXIT.USAGE);
+    }
+
     const { apiKey, apiBase, config } = await requireAuth(flags.key);
     const client = createClient(apiBase, apiKey);
 
-    const query = args[0];
+    // Several words are one query, with or without quotes around them.
+    const query = args.join(" ");
     if (!query) {
         fatal("Search query required. Usage: dosya search <query>", EXIT.USAGE);
     }
@@ -78,20 +86,21 @@ export async function search(args: string[], flags: Record<string, string>): Pro
         const params = new URLSearchParams({ workspace_id: workspaceId, q: query, page: flags.page || "1" });
         const data = await client.get<SearchResponse>(`/api/search?${params}`);
 
-        let files = data.files ?? [];
-        if (flags.type) files = files.filter(f => matchesType(f.mime_type, flags.type));
+        let { files = [], folders = [], shared = [] } = data;
+        if (flags.type) {
+            files = files.filter(f => matchesType(f.mime_type, flags.type));
+            folders = [];
+            shared = [];
+        }
 
         if (flags.json !== undefined) {
-            printJson({ ...data, files });
+            printJson({ ...data, files, folders, shared });
             return;
         }
 
-        const folders = data.folders ?? [];
-        const shared = data.shared ?? [];
-
+        const page = data.pagination?.page ?? 1;
         if (files.length === 0 && folders.length === 0 && shared.length === 0) {
-            log(`No results for "${query}".`);
-            return;
+            log(flags.type ? `No ${flags.type} for "${query}" on page ${page}.` : `No results for "${query}".`);
         }
 
         if (folders.length > 0) {
@@ -117,7 +126,7 @@ export async function search(args: string[], flags: Record<string, string>): Pro
         }
 
         if (data.pagination?.has_more) {
-            log(`More results - rerun with --page ${(data.pagination.page ?? 1) + 1}`);
+            log(`More results - rerun with --page ${page + 1}`);
         }
     } catch (err) {
         fatalError(err);

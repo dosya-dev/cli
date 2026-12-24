@@ -1,227 +1,126 @@
 import { stat } from "fs/promises";
 import { nowUnix } from "@dosya-dev/shared";
-import { DosyaClient } from "../client";
-import { pairExcludes, foldForMatch, probeCaseInsensitive, CASE_INSENSITIVE_FS } from "./config";
+import { CalledOffError, DosyaClient } from "../client";
+import { pairExcludes, diskKey, probeCaseInsensitive, settingsAmong, CASE_INSENSITIVE_FS } from "./config";
 import { sha256File } from "./hash";
 import { loadState, saveState } from "./state";
 import { join } from "path";
-import { scanLocal, makeUnseenCheck, deeperThanScan, MAX_DEPTH, type ScanResult, type SkippedPath } from "./scan";
+import { scanLocal, makeUnseenCheck, deeperThanScan, MAX_DEPTH, type ScanResult, type SkippedPath, type LocalEntry } from "./scan";
 import { SyncRemote, buildRemotePaths } from "./remote";
-import { reconcilePlan, type HoldReason, type ReconcilePlan, type ReconcileNotice } from "./reconcile";
+import { markWhatSettles, reconcilePlan, type Diverged, type HoldReason, type ReconcileInput, type ReconcilePlan, type ReconcileNotice } from "./reconcile";
 import { applyActions, type SyncFailure, type SyncResults } from "./executor";
-import { recordPermanentFailures, suppressPermanentFailures } from "./permanent";
-import { gateSensitiveWrites, type SensitiveSkip } from "./sensitive-sync";
+import { findLockedFolders, type LockedReport } from "./locked-folders";
+import type { LocalEdits } from "./local-edits";
+import { recordPermanentFailures, refusedDeletions, suppressPermanentFailures } from "./permanent";
+import { dropBlockedDownloads, firstTimeFailures, gateSensitiveWrites, type SensitiveSkip } from "./sensitive-sync";
+import { setIgnoredAside } from "./ignored-records";
+import { findEdits, rememberBytes } from "./sensitive-edits";
+import { countRenamedElsewhere, followRenames, folderMoves } from "./sensitive-renames";
 import { debug } from "../output";
-import type { SyncPair, SyncPairState, SyncFileRecord, RemoteFile, SyncAction, SyncProgressFn, PermanentFailure, SensitiveRefusal } from "./types";
+import type { SyncPair, SyncFileRecord, RemoteFile, SyncAction, SyncProgressFn, PermanentFailure, SensitiveRefusal, LocalStamp } from "./types";
 
-/**
- * Keep the records of deletions the safety valve held back. Neither state
- * builder can rebuild them - a held delete-local has no remote file and a held
- * delete-remote has no local one - and a dropped record turns the survivor
- * into an untracked file that the next run copies back to the side it was
- * deleted from. Carried forward, the same deletion is planned (and held, or
- * applied once confirmed) again. See ReconcilePlan.heldBack.
- */
-function carryHeldBack(files: Record<string, SyncFileRecord>, prev: SyncPairState, held: ReconcilePlan["heldBack"]): void {
-    for (const a of held) {
-        const old = prev.files[a.remoteId];
-        if (old && !files[a.remoteId]) files[a.remoteId] = old;
-    }
+/** What one cycle saw, planned and did: everything the next records are built from. */
+interface CycleFacts {
+    /** The records the cycle started from. */
+    prev: Record<string, SyncFileRecord>;
+    scan: ScanResult;
+    /** The whole listing, with the files that were left out of the plan. */
+    remoteById: Map<string, RemoteFile>;
+    plan: ReconcilePlan;
+    /** What the executor did, or null when there was nothing to do. */
+    results: SyncResults | null;
+    /** Server ids whose record stays exactly as it is, on top of those the plan names. */
+    untouched: string[];
+    /** Server ids of planned uploads that were not tried, because the server refused them before. */
+    notTried: string[];
 }
 
 /**
- * Put back the previous record (or the absence of one) for files whose write
- * from the server was refused or skipped as sensitive. A state rebuilt from
- * "what both sides look like now" would otherwise record the server's new
- * version as synced over a local file that was never updated, and the next
- * local edit would upload over it as if it had been seen.
- */
-function restoreRefused(files: Record<string, SyncFileRecord>, prev: SyncPairState, remoteIds: Iterable<string>): void {
-    for (const id of remoteIds) {
-        const old = prev.files[id];
-        if (old) files[id] = old;
-        else delete files[id];
-    }
-}
-
-/**
- * Whether the local file at `localPath` may be recorded as server file `id`.
+ * The records the next run starts from, built from what this one DID. A second
+ * scan and listing at the end would record whatever changed meanwhile.
  *
- * A file the server renamed or moved is paired with the local file at its new
- * path only when that is its own file: it was moved there this cycle (the
- * caller checks that first), the record already pointed there, or the engine
- * found the same bytes there (`adoptRenamed`). Recording whatever sat at the
- * new path made an unrelated local file "tracked": the next server change
- * overwrote it with no conflicted copy, a server delete removed it, and a
- * local edit uploaded it as a new version of the renamed file.
+ * THE RULE: a record says "the file here and the file on dosya held the same
+ * bytes". One is made only when this run carried the bytes from one side to
+ * the other, or compared their checksums. Every other file keeps the record it
+ * had, with what it says about the bytes unchanged, or has none.
+ *
+ * Two files under one name prove nothing. A file that was put on dosya in
+ * place of another one used to be recorded unseen: the next run then took it
+ * for deleted on one of the two sides, and deleted it on the other.
  */
-function mayAdopt(id: string, localPath: string, prev: SyncPairState | undefined, adoptRenamed: Set<string>): boolean {
-    const old = prev?.files[id];
-    return !old || old.localPath === localPath || adoptRenamed.has(id);
-}
-
-/**
- * Rebuild the "last synced" snapshot from the post-cycle local + remote state:
- * every file present on both sides at the same path becomes a record. Anything
- * that failed to transfer is absent from one side and simply retried next cycle.
- */
-function buildState(
-    pairId: string,
-    scan: ScanResult,
-    remoteById: Map<string, RemoteFile>,
-    permanentFailures: Record<string, PermanentFailure>,
-    keepLocalPath: Map<string, string> = new Map(),
-    prev?: SyncPairState,
-    adoptRenamed: Set<string> = new Set(),
-): SyncPairState {
+function buildRecords(c: CycleFacts): Record<string, SyncFileRecord> {
+    const { prev, scan, remoteById, plan, results } = c;
     const files: Record<string, SyncFileRecord> = {};
     const now = nowUnix();
-    for (const r of remoteById.values()) {
-        const localPath = keepLocalPath.get(r.id) ?? r.relPath;
-        if (!mayAdopt(r.id, localPath, prev, adoptRenamed)) {
-            const old = prev!.files[r.id];
-            const lo = scan.entries.get(old.localPath);
-            if (lo && !lo.isDir) files[r.id] = old;
-            continue;
-        }
-        const l = scan.entries.get(localPath);
-        if (l && !l.isDir) {
-            files[r.id] = {
-                remoteId: r.id, remoteName: r.name, remoteFolderId: r.folderId,
-                remoteSize: r.size, remoteUpdatedAt: r.updatedAt, remoteVersion: r.version,
-                localPath, localSize: l.size, localMtimeMs: l.mtimeMs, syncedAt: now,
-            };
-        }
-    }
-    return { pairId, lastFullSyncAt: now, files, folders: {}, permanentFailures };
-}
+    // Local moves run after the transfers, so a file may be at another path
+    // now than where its bytes were read or written.
+    const movedTo = new Map(results?.movedLocal.map(m => [m.remoteId, m.toPath]));
+    // Local path -> the server file whose copy this run put or found there. No
+    // other record keeps such a path: it would be paired with that copy.
+    const holder = new Map(results?.movedLocal.map(m => [m.toPath, m.remoteId]));
 
-/**
- * Build the next "last synced" state from what this cycle actually DID -
- * initial scan + initial snapshot + per-action results - instead of re-scanning
- * and re-fetching a full snapshot (which doubled the two most expensive
- * operations per cycle, and, being an eventually-consistent read-back, could
- * record a FAILED download as synced and freeze it forever).
- *
- * Rules, per remote file in the initial snapshot:
- * - action failed        → carry the previous record forward, so it retries;
- * - deleted remotely     → drop;
- * - downloaded           → record remote (snapshot) + local (post-write stat);
- * - version uploaded     → record remote (server result) + local (scan);
- * - moved locally        → record under the new path (rename keeps mtime);
- * - otherwise            → present on both sides ⇒ record scan + snapshot.
- * Plus one record per successfully committed NEW upload (server timestamp).
- *
- * Returns null when any upload result lacks the server timestamp (an older
- * API during rollout) - the caller then falls back to the read-back path
- * rather than guessing a timestamp and causing churn.
- */
-function buildStateFromResults(
-    pairId: string,
-    scan: ScanResult,
-    remoteById: Map<string, RemoteFile>,
-    prev: SyncPairState,
-    res: SyncResults,
-    permanentFailures: Record<string, PermanentFailure>,
-    keepLocalPath: Map<string, string> = new Map(),
-    adoptRenamed: Set<string> = new Set(),
-): SyncPairState | null {
-    for (const u of res.uploadedNew) if (u.updatedAt === null) return null;
-    for (const v of res.uploadedVersion) if (v.updatedAt === null) return null;
-
-    const now = nowUnix();
-    const files: Record<string, SyncFileRecord> = {};
-    const failed = new Set(res.failedRemoteIds);
-    const deletedRemote = new Set(res.deletedRemoteIds);
-    const moved = new Map(res.movedLocal.map(m => [m.remoteId, m]));
-    const versioned = new Map(res.uploadedVersion.map(v => [v.remoteId, v]));
-    const pulled = new Map(res.downloaded.map(d => [d.remoteId, d]));
-
-    for (const r of remoteById.values()) {
-        if (failed.has(r.id)) {
-            const old = prev.files[r.id];
-            if (old) files[r.id] = old;
-            continue;
-        }
-        if (deletedRemote.has(r.id)) continue;
-
-        const pull = pulled.get(r.id);
-        if (pull) {
-            files[r.id] = {
-                remoteId: r.id, remoteName: r.name, remoteFolderId: r.folderId,
-                remoteSize: r.size, remoteUpdatedAt: r.updatedAt, remoteVersion: r.version,
-                localPath: pull.relPath, localSize: pull.size, localMtimeMs: pull.mtimeMs, syncedAt: now,
-            };
-            continue;
-        }
-
-        const move = moved.get(r.id);
-        // A push-mode pair keeps a server-renamed file at its local path.
-        const localPath = move ? move.toPath : keepLocalPath.get(r.id) ?? r.relPath;
-        if (!move && !mayAdopt(r.id, localPath, prev, adoptRenamed)) {
-            // Not this record's file: keep the record where it was.
-            const old = prev.files[r.id];
-            const lo = scan.entries.get(old.localPath);
-            if (lo && !lo.isDir) files[r.id] = old;
-            continue;
-        }
-        // The scan predates a local move, so look the entry up at the old path.
-        const l = scan.entries.get(move ? move.fromPath : localPath);
-        if (!l || l.isDir) continue; // not present locally (e.g. just deleted) → not synced
-
-        const ver = versioned.get(r.id);
+    // 1) Files whose bytes were carried or compared. That stands, also when a
+    //    later step for the same file failed.
+    const record = (r: Omit<RemoteFile, "relPath">, path: string, local: LocalStamp): void => {
+        const localPath = movedTo.get(r.id) ?? path;
+        holder.set(localPath, r.id);
         files[r.id] = {
             remoteId: r.id, remoteName: r.name, remoteFolderId: r.folderId,
-            remoteSize: ver ? ver.size : r.size,
-            remoteUpdatedAt: ver ? ver.updatedAt! : r.updatedAt,
-            remoteVersion: ver ? ver.version : r.version,
-            localPath, localSize: l.size, localMtimeMs: l.mtimeMs, syncedAt: now,
+            remoteSize: r.size, remoteUpdatedAt: r.updatedAt, remoteVersion: r.version,
+            localPath, localSize: local.size, localMtimeMs: local.mtimeMs, syncedAt: now,
         };
+    };
+    // An older server does not say when it stored an upload. 0 counts as
+    // "touched since", the cautious answer, until the next listing tells.
+    const storedAt = (at: number | null) => at ?? 0;
+    for (const [id, path] of plan.matched) {
+        const [r, local] = [remoteById.get(id)!, scan.entries.get(path)!];
+        record(r, path, local);
+        if (r.size !== local.size) files[id].sizesMayDiffer = true;
+    }
+    for (const d of results?.downloaded ?? []) {
+        record(remoteById.get(d.remoteId)!, d.localPath, d);
+        if (d.sizesMayDiffer) files[d.remoteId].sizesMayDiffer = true;
+    }
+    for (const u of results?.uploadedVersion ?? []) {
+        record({ ...remoteById.get(u.remoteId)!, size: u.size, updatedAt: storedAt(u.updatedAt), version: u.version }, u.localPath, u.local);
+    }
+    for (const u of results?.uploadedNew ?? []) {
+        record({ id: u.fileId, name: u.name, folderId: u.folderId, size: u.size, updatedAt: storedAt(u.updatedAt), version: u.version }, u.relPath, u.local);
     }
 
-    // Uploads the withheld-subtree guard skipped. Their ids are absent from
-    // remoteById - that absence is the whole reason they were skipped - so the
-    // loop above cannot reach them, and without this they would drop out of
-    // state and come back next cycle as untracked local files, which upload
-    // and create their folders like any new file. Carrying the previous record
-    // forward keeps them tracked, so the guard fires again rather than once.
-    // The record is dropped as normal once the local file is gone.
-    for (const id of res.skippedWithheldIds) {
-        const old = prev.files[id];
-        if (!old) continue;
-        const l = scan.entries.get(old.localPath);
-        if (!l || l.isDir) continue;
-        files[id] = old;
+    // 2) Every other file: carry its record on, or let it go.
+    const failed = new Set(results?.failedRemoteIds);
+    const untouched = new Set([...c.untouched, ...plan.keepRecords, ...plan.heldBack.map(a => a.remoteId)]);
+    // The server file is gone, but this copy is not dealt with yet: its upload
+    // failed or was held back, or the file that took its name was not fetched.
+    // Without its record it would count as a new file on the next run, which
+    // would rebuild a withheld folder for it, or put it over the new one.
+    const pending = new Set([...failed, ...(results?.skippedWithheldIds ?? []), ...c.notTried]);
+    for (const [id, path] of plan.replaced) {
+        if (holder.has(path)) continue;
+        pending.add(id);
+        delete files[id]; // made above for a copy under its new name: the old one stays instead
     }
-
-    // A tracked file whose upload failed although its remote record is not in
-    // this snapshot (a stale listing, a refused commit, a same-name file the
-    // server already holds). Same reasoning as the withheld ids above: keep
-    // the old record so the file stays tracked. Dropping it is what let a
-    // later run, once the listing caught up, see "unchanged locally, gone on
-    // the server" and delete the edited local copy (bug report 2026-12-05,
-    // issue 2). With the record kept, the next run compares it against the
-    // real server file and uploads the edit as a new version.
-    for (const id of res.failedRemoteIds) {
-        if (remoteById.has(id) || files[id]) continue;
-        const old = prev.files[id];
-        if (!old) continue;
-        const l = scan.entries.get(old.localPath);
-        if (!l || l.isDir) continue;
-        files[id] = old;
+    const gone = new Set([...plan.staleClaims, ...(results?.deletedRemoteIds ?? [])]);
+    for (const [id, old] of Object.entries(prev)) {
+        const localPath = movedTo.get(id) ?? old.localPath;
+        if (files[id] || gone.has(id) || (holder.get(localPath) ?? id) !== id) continue;
+        const r = remoteById.get(id);
+        const keep = localPath === old.localPath ? old : { ...old, localPath };
+        if (untouched.has(id) || (r && failed.has(id))) { files[id] = keep; continue; }
+        const local = scan.entries.get(old.localPath);
+        if (!local || local.isDir) continue; // gone here, or ignored now
+        if (r) {
+            // Its name, folder and time may move on without the bytes changing.
+            files[id] = keep === old && r.name === old.remoteName && r.folderId === old.remoteFolderId && r.updatedAt === old.remoteUpdatedAt
+                ? old
+                : { ...keep, remoteName: r.name, remoteFolderId: r.folderId, remoteUpdatedAt: r.updatedAt };
+        } else if (pending.has(id)) {
+            files[id] = keep;
+        }
     }
-
-    for (const u of res.uploadedNew) {
-        const l = scan.entries.get(u.relPath);
-        if (!l || l.isDir) continue;
-        files[u.fileId] = {
-            remoteId: u.fileId, remoteName: u.name, remoteFolderId: u.folderId,
-            remoteSize: u.size, remoteUpdatedAt: u.updatedAt!, remoteVersion: u.version,
-            localPath: u.relPath, localSize: l.size, localMtimeMs: l.mtimeMs, syncedAt: now,
-        };
-    }
-
-    return { pairId, lastFullSyncAt: now, files, folders: {}, permanentFailures };
+    return files;
 }
 
 export interface CycleResult {
@@ -254,13 +153,21 @@ export interface CycleResult {
      * did not. Not downloaded (the mode never does) and not absorbed either:
      * reported on every run until the local file changes and uploads.
      */
-    diverged: { remoteId: string; relPath: string }[];
+    diverged: Diverged[];
     /**
      * Local paths left out of the scan that make it incomplete: folders
      * deeper than the scan goes and files over the size limit. Not synced,
      * and nothing on dosya is deleted because of them.
      */
     skippedLocal: SkippedPath[];
+    /** Local paths of files that were synced until now and that an ignore rule covers since. Only this run names them. */
+    newlyIgnored: string[];
+    /** Folders that are locked on dosya and therefore not synced now. */
+    locked: LockedReport;
+    /** pull / pull-safe: files that were edited here. The mode never uploads; they are named on every run. */
+    localEdits: LocalEdits;
+    /** Copies of the CLI's own settings in the remote folder. Named on every run until they are gone. */
+    settingsOnDosya: string[];
 }
 
 export interface CycleOptions {
@@ -278,20 +185,33 @@ export interface CycleOptions {
      * not known to be real.
      */
     allowMassDelete?: boolean;
+    /**
+     * Set by a watch that runs while files still change: the deletions its
+     * last run held (see deletionKey). They are only carried out when they are
+     * the same again. The guard above looks at one run, so a long deletion
+     * that is cut into slices would pass it slice by slice.
+     */
+    deletionsBefore?: string;
+    /**
+     * Asked during the run: true once the pair is not what it was at the start
+     * (`sync remove`, or a removed pair that was added again in another mode).
+     * The run then ends with a CalledOffError and leaves no record.
+     */
+    over?: () => boolean;
 }
 
 /**
  * One line telling the user that deletions were held back and how to proceed,
  * or null when nothing was held.
  */
-export function describeHeldBack(held: CycleResult["heldBack"]): string | null {
-    if (held.count === 0) return null;
+export function describeHeldBack(held: CycleResult["heldBack"], pairId: string): string | null {
+    if (held.count === 0 || held.reason === "still-changing") return null; // settles by itself
     const n = `${held.count} deletion${held.count === 1 ? "" : "s"}`;
     switch (held.reason) {
         case "mass-delete":
             return `held back ${n}: this run would delete more than half of the tracked files, or every tracked file is gone from one side. `
                 + `Nothing was deleted and the files will not be copied back. `
-                + `Run 'dosya sync run --allow-deletes' to apply them, or restore the files.`;
+                + `To see them: dosya sync run ${pairId} --dry-run. To apply them: dosya sync run ${pairId} --allow-deletes. Or restore the files.`;
         case "local-incomplete":
             return `held back ${n}: a local folder could not be read, so missing files may not really be gone. `
                 + `They stay pending until the whole folder can be read.`;
@@ -333,7 +253,7 @@ export function findNameCollisions(
     const spellings = new Map<string, string[]>();
     if (!caseInsensitive) return { ids, foldedPaths, spellings };
 
-    const fold = (p: string) => foldForMatch(p, true);
+    const fold = (p: string) => diskKey(p, true);
     // folded path -> the distinct ways the server spells it ("f:" file, "d:" folder)
     const seen = new Map<string, Set<string>>();
     const note = (key: string, spelled: string) => {
@@ -384,69 +304,111 @@ export function noticeFailure(n: ReconcileNotice): SyncFailure {
                 + `The local copy was kept and is no longer synced. Move the file back on dosya, or remove the local copy, to clear this.`,
         };
     }
+    if (n.kind === "different-file") {
+        return {
+            action: `name-in-use ${n.localPath}`,
+            path: n.localPath,
+            pending: true,
+            error: n.notUploaded
+                ? `${n.localPath} was not uploaded: another file has this name on dosya. `
+                    + `Neither was changed. Rename the one on this computer to upload it as well.`
+                : n.settlesItself
+                    ? `not downloaded yet: ${n.remotePath} on dosya is a new file, and the one that has this name here was renamed there. `
+                        + `That one moves out of the way first, and a later run downloads the new one. You do not have to do anything.`
+                    : `${n.remotePath} on dosya is a different file from ${n.localPath} on this computer. `
+                        + `Neither was changed. Rename one of the two to sync both.`,
+        };
+    }
     return {
         action: `renamed-on-dosya ${n.localPath}`,
         path: n.localPath,
         pending: true,
-        error: `${n.localPath} was renamed or moved on dosya to ${n.remotePath}, but a different local file is already at ${n.remotePath}. `
+        error: n.settlesItself
+            ? `not renamed yet: ${n.localPath} was renamed or moved on dosya to ${n.remotePath}, and the file that has this name here moves out of the way first. `
+                + `A later run renames it. You do not have to do anything.`
+            : `${n.localPath} was renamed or moved on dosya to ${n.remotePath}, but a different local file is already at ${n.remotePath}. `
             + `Neither file was changed. Rename or move the local ${n.remotePath} to let the rename through.`,
     };
 }
 
-/**
- * Tracked files the server renamed onto a path where a local file already
- * sits, and that local file holds the same bytes (size, and SHA-256 against
- * the server's content_hash). Only these are paired with the file at the new
- * path; see mayAdopt. Without a server hash, equal size alone is not proof.
- */
-async function findRenamedOntoIdentical(
-    root: string,
-    local: Map<string, { size: number; isDir: boolean }>,
-    remote: Map<string, RemoteFile>,
-    state: SyncPairState,
-): Promise<Set<string>> {
-    const out = new Set<string>();
-    for (const rec of Object.values(state.files)) {
-        const r = remote.get(rec.remoteId);
-        if (!r || r.relPath === rec.localPath || !r.contentHash) continue;
-        const l = local.get(r.relPath);
-        if (!l || l.isDir || l.size !== r.size) continue;
-        try {
-            if (await sha256File(join(root, r.relPath)) === r.contentHash) out.add(r.id);
-        } catch {
-            /* unreadable now: treated as a different file */
-        }
+/** What was read of local files, so that `sync watch` does not read an unchanged one again in every cycle. */
+const readBefore = new Map<string, LocalStamp & { sha256: string }>();
+
+/** The SHA-256 of a local file; undefined when it cannot be read, or is not the file the scan saw any more. */
+async function readSha256(full: string, scanned: LocalStamp): Promise<string | undefined> {
+    const known = readBefore.get(full);
+    if (known && known.size === scanned.size && known.mtimeMs === scanned.mtimeMs) return known.sha256;
+    let own: string;
+    try {
+        own = await sha256File(full);
+        const now = await stat(full);
+        if (now.size !== scanned.size || now.mtimeMs !== scanned.mtimeMs) return undefined;
+    } catch {
+        return undefined;
     }
-    return out;
+    readBefore.set(full, { size: scanned.size, mtimeMs: scanned.mtimeMs, sha256: own });
+    return own;
 }
 
 /**
- * Untracked files present on both sides at the same path with the same bytes:
- * same size, and the local SHA-256 equals the server's content_hash. Only
- * files the server has hashed qualify; without a hash, equal size alone is not
- * proof, and the pair goes through the usual conflict handling.
+ * Plan the cycle. Where the plan had to do without the checksums of a pair,
+ * they are compared, and it is made again if they say something else than it
+ * assumed (see ReconcilePlan.compare). Only files the server has hashed can
+ * be: without a hash, equal size is no proof, and they get the usual handling.
+ * `records` are brought up to date with what was learned about the local files.
  */
-async function findIdentical(
+async function planWithChecksums(
     root: string,
-    local: Map<string, { size: number; isDir: boolean }>,
-    remote: Map<string, RemoteFile>,
-    state: SyncPairState,
-): Promise<Set<string>> {
-    const trackedLocal = new Set(Object.values(state.files).map(r => r.localPath));
-    const out = new Set<string>();
-    const candidates = [...remote.values()].filter(r => {
-        if (state.files[r.id] || !r.contentHash || trackedLocal.has(r.relPath)) return false;
-        const l = local.get(r.relPath);
-        return !!l && !l.isDir && l.size === r.size;
-    });
-    for (const r of candidates) {
-        try {
-            if (await sha256File(join(root, r.relPath)) === r.contentHash) out.add(r.relPath);
-        } catch {
-            /* unreadable now: leave it to the normal plan */
+    input: Omit<ReconcileInput, "sameBytes" | "asRecorded">,
+    records: Record<string, SyncFileRecord>,
+): Promise<ReconcilePlan> {
+    const key = (remoteId: string, localPath: string, asRecorded?: true) => `${asRecorded ? "record" : "server"}\0${remoteId}\0${localPath}`;
+    const compared = new Map<string, boolean | undefined>();
+    let unchanged: Map<string, SyncFileRecord> | undefined;
+    /** The record of a file that has not changed since, by path. */
+    const unchangedRecord = (localPath: string): SyncFileRecord | undefined => {
+        unchanged ??= new Map(Object.values(input.state.files).flatMap(rec => {
+            const l = input.local.get(rec.localPath);
+            const honest = rec.localSize === rec.remoteSize || rec.sizesMayDiffer;
+            return honest && l && !l.isDir && l.size === rec.localSize && l.mtimeMs === rec.localMtimeMs ? [[rec.localPath, rec] as const] : [];
+        }));
+        return unchanged.get(localPath);
+    };
+    /**
+     * The checksum of a local file. What is learned goes into the records, so
+     * that the next scheduled run does not read a large file again that stays
+     * different from the server's.
+     */
+    const localSha256 = async (localPath: string): Promise<string | undefined> => {
+        const rec = unchangedRecord(localPath);
+        if (rec?.sha256) return rec.sha256;
+        const own = await readSha256(join(root, localPath), input.local.get(localPath)!);
+        if (rec && own) records[rec.remoteId] = { ...records[rec.remoteId], sha256: own };
+        return own;
+    };
+    for (;;) {
+        const plan = reconcilePlan({
+            ...input,
+            sameBytes: (id, path) => compared.get(key(id, path)),
+            asRecorded: (id, path) => compared.get(key(id, path, true)),
+        });
+        let planAgain = false;
+        for (const { remoteId, localPath, asRecorded } of plan.compare) {
+            const k = key(remoteId, localPath, asRecorded);
+            if (compared.has(k)) continue;
+            const local = input.local.get(localPath)!;
+            const own = await localSha256(localPath);
+            const [other, assumed] = asRecorded
+                ? [records[remoteId].sha256, undefined]
+                : [input.remote.get(remoteId)!.contentHash, local.size === input.remote.get(remoteId)!.size ? false : undefined];
+            const same = own === undefined ? undefined : own === other;
+            compared.set(k, same);
+            if (same !== undefined && same !== assumed) planAgain = true;
+            // Only saved again: it is the file of the record, with a new time.
+            if (asRecorded && same) records[remoteId] = { ...records[remoteId], localSize: local.size, localMtimeMs: local.mtimeMs };
         }
+        if (!planAgain) return plan;
     }
-    return out;
 }
 
 /**
@@ -456,7 +418,7 @@ async function findIdentical(
  * uploaded, and other modes leaned on the incomplete-scan hold alone to keep
  * from reading every file as deleted.
  */
-async function requireRoot(root: string): Promise<void> {
+export async function requireRoot(root: string): Promise<void> {
     let st;
     try {
         st = await stat(root);
@@ -471,6 +433,38 @@ async function requireRoot(root: string): Promise<void> {
     }
 }
 
+/** The scan, the planner and the records ask about the same files: each is matched with the patterns once per cycle. */
+function rememberAnswers(isExcluded: (relPath: string, isFolder?: boolean) => boolean): typeof isExcluded {
+    const files = new Map<string, boolean>();
+    return (relPath, isFolder) => {
+        if (isFolder) return isExcluded(relPath, true);
+        let hit = files.get(relPath);
+        if (hit === undefined) files.set(relPath, hit = isExcluded(relPath));
+        return hit;
+    };
+}
+
+/**
+ * pull / pull-safe on a disk that folds case: a file that is here in another
+ * upper or lower case than its record is that file. The mode sends no names to
+ * dosya, and fetching it under the recorded one failed on every run, because
+ * the disk said that the name was taken. (In the other modes it is a rename
+ * made here.)
+ */
+function nameAsRecorded(entries: Map<string, LocalEntry>, records: Record<string, SyncFileRecord>, root: string): void {
+    const missing = Object.values(records).filter(rec => !entries.has(rec.localPath));
+    if (missing.length === 0 || !probeCaseInsensitive(root)) return;
+    const recorded = new Set(Object.values(records).map(rec => rec.localPath));
+    const spare = new Map([...entries.keys()].filter(path => !recorded.has(path)).map(path => [diskKey(path, true), path]));
+    for (const { localPath } of missing) {
+        const here = spare.get(diskKey(localPath, true));
+        const entry = here === undefined ? undefined : entries.get(here);
+        if (here === undefined || !entry || entry.isDir) continue;
+        entries.delete(here);
+        entries.set(localPath, entry);
+    }
+}
+
 /** One full reconcile+apply cycle for a pair. `dryRun` plans without transferring. */
 export async function runCycle(
     client: DosyaClient,
@@ -479,23 +473,26 @@ export async function runCycle(
     onProgress?: SyncProgressFn,
     opts: CycleOptions = {},
 ): Promise<CycleResult> {
-    const remote = new SyncRemote(client, pair.remoteWorkspaceId);
-    const isExcluded = pairExcludes(pair);
-
+    const remote = new SyncRemote(opts.over ? client.whileNot(opts.over) : client, pair.remoteWorkspaceId);
+    // Before anything in the folder is read: on a share that hangs, that would
+    // hold up every other pair, and the signal that is to end the watch.
     await requireRoot(pair.local);
+    const isExcluded = rememberAnswers(pairExcludes(pair));
     // Read first: a damaged state stops the pair before any transfer.
-    const state = loadState(pair.id);
+    const loaded = loadState(pair.id);
 
     onProgress?.({ kind: "scan" });
     const scan = await scanLocal(pair.local, isExcluded, { oneFileSystem: pair.oneFileSystem });
     if (scan.unreadable.includes("")) {
         throw new Error(`the local folder ${pair.local} cannot be read. Nothing was synced and nothing was deleted on either side.`);
     }
+    if (pair.syncMode === "pull" || pair.syncMode === "pull-safe") nameAsRecorded(scan.entries, loaded.files, pair.local);
     onProgress?.({ kind: "snapshot" });
     // Hashes let a download be checked against the server's checksum and an
     // untracked pair of identical files be matched instead of conflicted.
     const snap = await remote.snapshot(pair.remoteFolderId, { hashes: true });
     const remoteById = buildRemotePaths(snap.files, snap.folders, pair.remoteFolderId);
+    const { state, ignored, newlyIgnored } = setIgnoredAside(loaded, isExcluded, scan.entries, remoteById, snap.truncated || snap.withheld.length > 0);
 
     // Names this disk cannot keep apart are left out of the plan entirely,
     // on both sides and in the state: never downloaded, uploaded or deleted.
@@ -521,7 +518,7 @@ export async function runCycle(
     let planLocal = scan.entries;
     let planState = state;
     if (clash.ids.size > 0 || tooDeep.size > 0) {
-        const fold = (p: string) => foldForMatch(p, true);
+        const fold = (p: string) => diskKey(p, true);
         const clashes = (rel: string) => clash.ids.size > 0 && inCollision(fold(rel), clash.foldedPaths);
         planRemote = new Map([...remoteById].filter(([id]) => !clash.ids.has(id) && !tooDeep.has(id)));
         planLocal = new Map([...scan.entries].filter(([rel]) => !clashes(rel) && !tooDeepLocalPaths.has(rel)));
@@ -558,10 +555,20 @@ export async function runCycle(
         debug(`sync: ${clash.ids.size} remote file(s) left out: names that fold together on this disk`);
     }
 
-    const identical = await findIdentical(pair.local, planLocal, planRemote, planState);
-    const renamedOntoIdentical = await findRenamedOntoIdentical(pair.local, planLocal, planRemote, planState);
+    const locked = findLockedFolders({
+        withheld: snap.withheld, rootFolderId: pair.remoteFolderId, state, local: scan.entries,
+        remote: remoteById, folders: snap.folders, fold: p => diskKey(p, caseInsensitive),
+    });
+    if (locked) {
+        planLocal = new Map([...planLocal].filter(([rel]) => !locked.covers(rel)));
+        planState = { ...planState, files: Object.fromEntries(Object.entries(planState.files).filter(([id]) => !locked.records.has(id))) };
+    }
 
-    const plan = reconcilePlan({
+    const moves = folderMoves({ root: pair.local, rootFolderId: pair.remoteFolderId, state, folders: snap.folders, truncated: snap.truncated });
+    const records = { ...state.files };
+    const startedAt = nowUnix();
+    const retryRefused = opts.retryPermanent === true;
+    const plan = await planWithChecksums(pair.local, {
         local: planLocal,
         remote: planRemote,
         state: planState,
@@ -571,77 +578,112 @@ export async function runCycle(
         remoteIncomplete: snap.truncated,
         isExcluded,
         allowMassDelete: opts.allowMassDelete === true,
-        identical,
-        renamedOntoIdentical,
+        deletionsBefore: opts.deletionsBefore,
+        renamedButRefused: pair.allowSensitive === true ? 0 : countRenamedElsewhere(moves, planState, planRemote),
         localUnseen: makeUnseenCheck(scan.skipped),
-    });
+        refusedDeletions: retryRefused ? undefined : refusedDeletions(state.permanentFailures, startedAt),
+    }, records);
     const planned = plan.actions;
-    const noticeFailures = plan.notices.map(noticeFailure);
-    const skippedLocal = scan.skipped.filter(s => s.reason === "too-deep" || s.reason === "too-large");
+    const beyondReach = scan.skipped.filter(s => s.reason === "too-deep" || s.reason === "too-large");
+    // A file that was synced before iCloud took it off this disk is on dosya.
+    // One that never was is not, and only this line says so.
+    const known = new Set<string>();
+    if (scan.skipped.some(s => s.reason === "in-icloud")) {
+        for (const r of Object.values(state.files)) {
+            for (let at = r.localPath.length; at > 0; at = r.localPath.lastIndexOf("/", at - 1)) known.add(r.localPath.slice(0, at));
+        }
+    }
+    const notOnDosya = pair.syncMode.startsWith("pull") ? [] : scan.skipped.filter(s => s.reason === "in-icloud" && !known.has(s.path) && !isExcluded(s.path));
+    const skippedLocal = [...beyondReach, ...notOnDosya];
     // The planner holds deletions for any incomplete scan. Say why: a folder
     // that could not be read, or paths the scan left out on purpose because
     // they are beyond its reach (too deep, too large) - a different fix.
-    const holdReason: HoldReason | null = plan.holdReason === "local-incomplete" && scan.unreadable.length === 0 && skippedLocal.length > 0
+    const holdReason: HoldReason | null = plan.holdReason === "local-incomplete" && scan.unreadable.length === 0 && beyondReach.length > 0
         ? "local-unscanned"
         : plan.holdReason;
     const heldBack: CycleResult["heldBack"] = {
         count: plan.heldBack.length, reason: holdReason, actions: plan.heldBack,
-        ...(holdReason === "local-unscanned" ? { unscanned: skippedLocal.length } : {}),
+        ...(holdReason === "local-unscanned" ? { unscanned: beyondReach.length } : {}),
     };
     if (plan.heldBack.length > 0) {
         debug(`sync: held back ${plan.heldBack.length} deletion(s) (${holdReason})`);
     }
     const diverged = plan.diverged;
-    // Records to keep exactly as they were: the clashing names (left alone
-    // until renamed) and push-mode divergences (reported again next run).
-    // Plus what the plan left alone on purpose (see ReconcilePlan.keepRecords).
-    const keepRecords = [...clash.ids, ...diverged.map(d => d.remoteId), ...plan.keepRecords];
-    for (const rec of Object.values(state.files)) {
-        if (!planState.files[rec.remoteId]) keepRecords.push(rec.remoteId);
-    }
+    // Never planned, so left exactly as they were: clashing names, files nested too deep and locked folders.
+    const leftOut = planState === state ? [] : Object.keys(state.files).filter(id => !planState.files[id]);
 
     // Leave out what the server already refused with a 403 for an unchanged
     // file - the reconciler plans it again every cycle, and without this the
     // watcher retried and logged each refusal forever.
-    const gate = suppressPermanentFailures(planned, state.permanentFailures, scan.entries, opts.retryPermanent === true);
+    const gate = suppressPermanentFailures(planned, state.permanentFailures, scan.entries, retryRefused, startedAt);
+    const tried = new Set(gate.actions);
+    const notTried = planned.flatMap(a => (a.kind === "upload-new" && a.remoteId && !tried.has(a) ? [a.remoteId] : []));
     if (gate.suppressed.length > 0) {
         debug(`sync: ${gate.suppressed.length} path(s) skipped after an earlier permission refusal; 'dosya sync run' retries them`);
     }
 
     // Leave out writes to sensitive local paths that were already refused and
-    // reported for this same server file. A first-time one stays in the plan:
-    // the executor refuses it and reports it. An explicit run does not retry
-    // these - the answer is this pair's own setting, not the server's.
-    const sens = gateSensitiveWrites(gate.actions, state.sensitiveRefusals ?? {}, remoteById, {
+    // reported, and uploads over a refused version. A first-time download
+    // stays in the plan: the executor refuses it and reports it. An explicit
+    // run does not retry these - the answer is this pair's own setting, not
+    // the server's.
+    const guarded = pair.allowSensitive !== true;
+    const toGate = guarded
+        ? await followRenames(gate.actions, {
+            root: pair.local, moves, remote: remoteById, records,
+            matched: plan.matched, keepRecords: plan.keepRecords, unreadable: scan.unreadable,
+        })
+        : gate.actions;
+    const edits = guarded && pair.syncMode === "two-way"
+        ? await findEdits(toGate, { root: pair.local, local: scan.entries, remote: remoteById, records, refusals: state.sensitiveRefusals ?? {}, read: readSha256 })
+        : undefined;
+    const sens = gateSensitiveWrites(toGate, state.sensitiveRefusals ?? {}, remoteById, {
         allow: pair.allowSensitive === true,
         dryRun,
+        root: pair.local,
+        mode: pair.syncMode,
+        records,
+        moves,
+        edits,
     });
-    const actions = sens.actions;
-    const skippedSensitive = sens.skipped;
+    const { actions, skipped: skippedSensitive } = dropBlockedDownloads(sens.actions, sens.skipped, records);
     // A conflict whose pull was skipped still uploads its local edit, so its
     // record follows that upload like any other.
     const skippedIds = [...new Set(skippedSensitive.filter(s => !s.uploadInstead).map(s => s.remoteId))];
+    markWhatSettles(plan.notices, actions);
     if (skippedSensitive.length > 0) {
         debug(`sync: ${skippedSensitive.length} write(s) to sensitive local paths skipped (pair does not allow them)`);
     }
 
-    const extra = { unreadable: scan.unreadable, diverged, skippedLocal };
-    const planFailures = [...collisionFailures, ...noticeFailures];
+    const extra = {
+        unreadable: scan.unreadable, diverged, skippedLocal, newlyIgnored,
+        locked: { folders: locked?.folders ?? [], waiting: locked?.waiting ?? 0 },
+        localEdits: { paths: plan.localEdits, keepBoth: pair.conflictStrategy === "keep-both" },
+        settingsOnDosya: settingsAmong(pair.local, [...remoteById.values()].map(r => r.relPath)),
+    };
+    const planFailures = [...collisionFailures, ...plan.notices.map(noticeFailure), ...firstTimeFailures(skippedSensitive, pair.id)];
 
     if (dryRun) {
         return { plan: actions, applied: 0, conflicts: actions.filter(a => a.kind === "conflict").length, failures: planFailures, heldBack, skippedSensitive, ...extra };
     }
 
-    // No actions → local and remote already agree. Persist state from the scan
-    // and snapshot we already have and skip the finalize re-scan + re-snapshot
-    // entirely - this is the common steady-state (e.g. a cron re-run of an
-    // unchanged tree), where re-fetching a full paginated snapshot is pure waste.
+    const save = (results: SyncResults | null, permanentFailures: Record<string, PermanentFailure>, sensitiveRefusals: Record<string, SensitiveRefusal>) => {
+        if (opts.over?.()) throw new CalledOffError(); // a pair that is gone gets no new record
+        const files = buildRecords({ prev: records, scan, remoteById, plan, results, untouched: [...leftOut, ...skippedIds, ...gate.keepIds], notTried });
+        rememberBytes(files, remoteById);
+        const staying = [
+            ...Object.values(files).flatMap(rec => (remoteById.get(rec.remoteId)?.relPath === rec.localPath ? [] : [rec.localPath])),
+            ...Object.values(sensitiveRefusals).flatMap(rec => (rec.uploadHeld ? [rec.path] : [])),
+        ];
+        saveState({
+            pairId: pair.id, lastFullSyncAt: nowUnix(), folders: { ...locked?.known, ...moves.remember(staying) }, permanentFailures, sensitiveRefusals, files,
+            ...(Object.keys(ignored).length > 0 ? { ignored } : {}),
+        });
+    };
+
+    // Nothing to do: the usual case for a pair that runs on a schedule.
     if (actions.length === 0) {
-        const next = buildState(pair.id, scan, remoteById, gate.permanent, plan.keepLocalPath, state, renamedOntoIdentical);
-        carryHeldBack(next.files, state, plan.heldBack);
-        restoreRefused(next.files, state, [...skippedIds, ...keepRecords]);
-        next.sensitiveRefusals = sens.carried;
-        saveState(next);
+        save(null, gate.permanent, sens.carried);
         return { plan: actions, applied: 0, conflicts: 0, failures: planFailures, heldBack, skippedSensitive, ...extra };
     }
 
@@ -652,7 +694,7 @@ export async function runCycle(
         deletes: actions.filter(a => a.kind === "delete-local" || a.kind === "delete-remote").length,
     });
 
-    const result = await applyActions(remote, pair, actions, snap.folders, onProgress, remoteById);
+    const result = await applyActions(remote, pair, actions, snap.folders, onProgress, remoteById, records, opts.over);
 
     onProgress?.({ kind: "finalize" });
 
@@ -661,7 +703,7 @@ export async function runCycle(
     const permanent = recordPermanentFailures(gate.permanent, result.results.permanentFailures, scan.entries, nowUnix());
 
     // This cycle's sensitive refusals join the ones still standing, stamped
-    // with the server file's identity so a new version is reported afresh.
+    // with the server file's identity.
     const sensitiveRefusals: Record<string, SensitiveRefusal> = { ...sens.carried };
     for (const r of result.results.refusedSensitive) {
         const rf = remoteById.get(r.remoteId);
@@ -669,39 +711,10 @@ export async function runCycle(
         sensitiveRefusals[r.remoteId] = {
             path: r.path, reason: r.reason,
             remoteUpdatedAt: rf.updatedAt, remoteSize: rf.size, remoteVersion: rf.version, refusedAt: nowUnix(),
+            ...(edits?.get(r.remoteId)?.local ? { local: edits.get(r.remoteId)!.local } : {}),
         };
     }
-    // A skipped write is, for the state, a write that did not happen: keep
-    // the previous record exactly as a failed action does.
-    result.results.failedRemoteIds.push(...skippedIds);
-
-    // Build the next state from what this cycle actually did - no second scan,
-    // no second snapshot. See buildStateFromResults.
-    const built = buildStateFromResults(pair.id, scan, remoteById, state, result.results, permanent, plan.keepLocalPath, renamedOntoIdentical);
-    if (built) {
-        carryHeldBack(built.files, state, plan.heldBack);
-        restoreRefused(built.files, state, keepRecords);
-        built.sensitiveRefusals = sensitiveRefusals;
-        saveState(built);
-    } else {
-        // The server didn't return result timestamps (older API during rollout)
-        // - fall back to the read-back: re-scan + re-snapshot and record what
-        // both sides look like now.
-        const scan2 = await scanLocal(pair.local, isExcluded, { oneFileSystem: pair.oneFileSystem });
-        const snap2 = await remote.snapshot(pair.remoteFolderId);
-        const remoteById2 = buildRemotePaths(snap2.files, snap2.folders, pair.remoteFolderId);
-        // Files this cycle moved or wrote are at their new paths on purpose.
-        const adopt = new Set([
-            ...renamedOntoIdentical,
-            ...result.results.movedLocal.map(m => m.remoteId),
-            ...result.results.downloaded.map(d => d.remoteId),
-        ]);
-        const next = buildState(pair.id, scan2, remoteById2, permanent, plan.keepLocalPath, state, adopt);
-        carryHeldBack(next.files, state, plan.heldBack);
-        restoreRefused(next.files, state, [...skippedIds, ...result.results.refusedSensitive.map(r => r.remoteId), ...result.results.failedRemoteIds, ...keepRecords]);
-        next.sensitiveRefusals = sensitiveRefusals;
-        saveState(next);
-    }
+    save(result.results, permanent, sensitiveRefusals);
 
     return {
         plan: actions, applied: result.applied, conflicts: result.conflicts,

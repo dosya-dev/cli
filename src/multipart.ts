@@ -1,16 +1,19 @@
 import { existsSync, readFileSync, writeFileSync, unlinkSync, renameSync, statSync } from "fs";
 import { randomInt } from "crypto";
-import type { DosyaClient } from "./client";
+import { VERSION_CONFLICT, type DosyaClient } from "./client";
 import type { FileProgress } from "./progress";
 import { debug, warn } from "./output";
 import { ApiError } from "./errors";
+import { getLongTimeout } from "./runtime";
 import { sha256File } from "./hash";
 import { pinnedStat, sourceFile } from "./pinned-source";
 
 /**
- * Header carrying the SHA-256 of the whole file on the multipart complete call
- * (and on a single PUT). Lowercase hex; the server compares it with the bytes
- * it assembled and refuses the upload when they differ.
+ * Header carrying the SHA-256 of the whole file, on a single PUT and on the
+ * complete call of an upload in parts. Lowercase hex. A single PUT with other
+ * bytes is refused. The parts are only put together at the complete call, so
+ * there the server hashes the stored file afterwards and reports a difference;
+ * `dosya verify` compares the two hashes at any later time.
  */
 export const SHA256_HEADER = "X-Dosya-Sha256";
 
@@ -103,6 +106,12 @@ export interface ResumableInfo {
     part_upload_url: string;
     complete_url: string;
     status_url: string;
+    /**
+     * True when the server has prepared the upload already, so that all parts
+     * may go at once. Older servers leave it out. It holds for the session just
+     * opened and is not saved for a resume (makeSidecar).
+     */
+    parallel_parts?: boolean;
 }
 
 export interface UploadedFile {
@@ -402,8 +411,11 @@ export function removeUploadSession(filePath: string): void {
     try { unlinkSync(sidecarPath(filePath)); } catch {}
 }
 
-export function makeSidecar(filePath: string, sessionId: string, size: number, resumable: ResumableInfo, dest: UploadDestination): UploadSidecar {
+export function makeSidecar(filePath: string, sessionId: string, size: number, session: ResumableInfo, dest: UploadDestination): UploadSidecar {
     const id = fileIdentity(filePath);
+    // A resumed upload goes by the parts the server holds, not by what init
+    // once said about sending them at once.
+    const { parallel_parts: _, ...resumable } = session;
     return {
         session_id: sessionId,
         file_size: size,
@@ -487,6 +499,20 @@ export class UploadSessionMismatchError extends Error {
     }
 }
 
+/**
+ * The server has thrown the parts of this session away: there was no room for
+ * the file at the end, or no permission for it any more. It still lists them,
+ * so only the completion tells. No later try can finish the session; the
+ * caller drops the sidecar and, when the session was a resumed one, starts a
+ * fresh one. A busy server keeps the parts and does not answer this.
+ */
+export class UploadSessionGoneError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "UploadSessionGoneError";
+    }
+}
+
 /** What in a status response contradicts the session being resumed, or null. Absent fields are not compared. */
 function statusMismatch(status: StatusResponse, sessionId: string, size: number, partSize: number, totalParts: number): string | null {
     if (typeof status.session_id === "string" && status.session_id !== sessionId) return "session id";
@@ -546,9 +572,9 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
     // The whole file's SHA-256, read in order alongside the part uploads
     // (parts go out of order and in parallel, and a resume skips the parts
     // already stored, so it cannot be built from the parts themselves). Sent
-    // with complete so the server can refuse an object whose bytes are not
-    // this file's. A second read of a file being uploaded costs far less
-    // than the network transfer it runs beside.
+    // with complete for the server to compare with what it stored. A second
+    // read of a file being uploaded costs far less than the network transfer
+    // it runs beside.
     const digest = sha256File(filePath);
     digest.catch(() => {}); // observed below; never an unhandled rejection
 
@@ -574,6 +600,10 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
                 method: "PUT",
                 rawBody: data,
                 headers: { "Content-Length": String(data.byteLength), ...opts.headers },
+                // As long as a whole file may take. The parts share one line,
+                // from the first one on when they all go at once, and 30 MB
+                // do not get through a slow line in the time of a short call.
+                timeout: getLongTimeout(600_000),
             });
 
             if (!res.ok) {
@@ -610,15 +640,16 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
         }
     }
 
-    // The first part is what creates the R2 multipart upload and fixes the
-    // object key. Racing several parts into that would have them each create a
-    // separate MPU, so establish it with one part before fanning out.
-    if (missing.length > 0) {
-        const [first, ...rest] = missing;
-        await sendPart(first);
+    // The multipart upload in R2 and its object key have to exist before parts
+    // can go side by side: several parts racing into that would each create one
+    // of their own. Either init has done it (`parallel_parts`), or a part that
+    // is stored already did, or the first part does it now, alone.
+    const prepared = uploaded.size > 0 || (!opts.resumed && resumable.parallel_parts === true);
+    if (!prepared && missing.length > 0) {
+        await sendPart(missing.shift()!);
         if (firstError) throw firstError;
-        await Promise.all(rest.map(sendPart));
     }
+    await Promise.all(missing.map(sendPart));
     if (firstError) throw firstError;
 
     const sha256 = await digest;
@@ -671,8 +702,11 @@ export async function uploadMultipart(opts: MultipartOptions): Promise<UploadedF
         headers: { ...opts.headers, [SHA256_HEADER]: sha256 },
     });
     if (!completeRes.ok) {
-        const err = completeRes.data as unknown as { error?: string };
-        throw new Error(err?.error ?? `Completing upload failed: HTTP ${completeRes.status}`);
+        const err = completeRes.data as unknown as { error?: string; code?: string };
+        const message = err?.error ?? `Completing upload failed: HTTP ${completeRes.status}`;
+        if (completeRes.status === 404 && err?.code === "upload_session_gone") throw new UploadSessionGoneError(message);
+        if (completeRes.status === 409 && message === VERSION_CONFLICT) throw new ApiError(message, 409);
+        throw new Error(message);
     }
     return completeRes.data.file;
 }
@@ -689,6 +723,11 @@ export interface ResumableUploadOptions {
     filePath: string;
     size: number;
     dest: UploadDestination;
+    /**
+     * Send the file in one request, without a session. Set for a small file.
+     * Null when it needs a session after all.
+     */
+    oneRequest?: () => Promise<UploadedFile | null>;
     /** Open a new session (POST /api/upload/init, with any slot waiting). */
     init: () => Promise<SessionInit>;
     /** Part concurrency, extra headers and per-part verification for the multipart path. */
@@ -703,12 +742,18 @@ export interface ResumableUploadOptions {
  * streams, and each caller retries it its own way): `{ uploadUrl }` comes
  * back instead of a file.
  *
+ * A small file goes up in one request (`oneRequest`) and opens no session,
+ * unless an earlier run left one it can resume.
+ *
  * The sidecar life cycle lives here so every caller gets the same answers:
  * - saved before the first byte, so an interrupt can resume;
  * - a resumed session the server no longer has (expired), or whose record
  *   describes another upload, is dropped and the file is uploaded once more
  *   through a fresh session - nothing was sent to the dead one, because
  *   uploadMultipart checks the status before the first part;
+ * - so is one whose parts the server has thrown away, which shows only when it
+ *   is completed. When that happens to a fresh session, its sidecar goes and
+ *   the error is the answer: one new start per run;
  * - a file that changed during the upload loses its sidecar too: its parts
  *   are of no use to the next attempt;
  * - removed after success.
@@ -724,6 +769,8 @@ export async function runResumableUpload(opts: ResumableUploadOptions): Promise<
             debug(`Reusing upload session ${resumed.session_id} for ${dest.file_name}`);
             session = { session_id: resumed.session_id, upload_url: `/api/upload/${resumed.session_id}`, resumable: resumed.resumable };
         } else {
+            const file = opts.oneRequest ? await opts.oneRequest() : null;
+            if (file) return { file };
             session = await opts.init();
             if (session.resumable) saveUploadSession(filePath, makeSidecar(filePath, session.session_id, size, session.resumable, dest));
         }
@@ -740,7 +787,9 @@ export async function runResumableUpload(opts: ResumableUploadOptions): Promise<
             return { file };
         } catch (err) {
             bar?.clear();
-            if (resumed && err instanceof UploadSessionMismatchError) {
+            const gone = err instanceof UploadSessionGoneError;
+            if (gone) removeUploadSession(filePath);
+            if (resumed && (gone || err instanceof UploadSessionMismatchError)) {
                 debug(`${err.message}; starting a new upload for ${dest.file_name}`);
                 removeUploadSession(filePath);
                 continue;

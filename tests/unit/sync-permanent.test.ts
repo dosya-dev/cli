@@ -53,27 +53,27 @@ describe("suppressPermanentFailures", () => {
     const del: SyncAction = { kind: "delete-remote", remoteId: "r2", relPath: "gone.txt" };
 
     it("skips an action whose file is unchanged since the refusal", () => {
-        const out = suppressPermanentFailures([upload, del], prev, local({ "a.txt": file(500) }), false);
+        const out = suppressPermanentFailures([upload, del], prev, local({ "a.txt": file(500) }), false, 2);
         expect(out.actions).toEqual([]);
         expect(out.suppressed.sort()).toEqual(["a.txt", "gone.txt"]);
         expect(Object.keys(out.permanent).sort()).toEqual(["a.txt", "gone.txt"]);
     });
 
     it("retries, and forgets the refusal, once the file changes locally", () => {
-        const out = suppressPermanentFailures([upload], prev, local({ "a.txt": file(900) }), false);
+        const out = suppressPermanentFailures([upload], prev, local({ "a.txt": file(900) }), false, 2);
         expect(out.actions).toEqual([upload]);
         expect(out.permanent["a.txt"]).toBeUndefined();
         expect(out.permanent["gone.txt"]).toBeDefined();
     });
 
     it("retries everything on an explicit run", () => {
-        const out = suppressPermanentFailures([upload, del], prev, local({ "a.txt": file(500) }), true);
+        const out = suppressPermanentFailures([upload, del], prev, local({ "a.txt": file(500) }), true, 2);
         expect(out.actions).toEqual([upload, del]);
         expect(out.permanent).toEqual({});
     });
 
     it("drops a record whose local file has since vanished", () => {
-        const out = suppressPermanentFailures([], prev, local({}), false);
+        const out = suppressPermanentFailures([], prev, local({}), false, 2);
         expect(out.permanent["a.txt"]).toBeUndefined();
         // A refused remote delete needs no local file; it stays until retried.
         expect(out.permanent["gone.txt"]).toBeDefined();
@@ -81,7 +81,7 @@ describe("suppressPermanentFailures", () => {
 
     it("leaves downloads alone even at a recorded path", () => {
         const dl: SyncAction = { kind: "download-update", relPath: "a.txt", remoteId: "r1", localPath: "a.txt" };
-        const out = suppressPermanentFailures([dl], prev, local({ "a.txt": file(500) }), false);
+        const out = suppressPermanentFailures([dl], prev, local({ "a.txt": file(500) }), false, 2);
         expect(out.actions).toEqual([dl]);
     });
 });

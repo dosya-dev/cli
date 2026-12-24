@@ -28,10 +28,22 @@ export class AuthError extends Error {
 }
 
 export class NetworkError extends Error {
-    constructor(message: string) {
-        super(message);
+    constructor(message: string, options?: ErrorOptions) {
+        super(message, options);
         this.name = "NetworkError";
     }
+}
+
+/** Whether the connection dropped before the answer came. Not for a server that was never reached. */
+export function connectionDropped(err: unknown): boolean {
+    // Bun says it with a plain Error or with a TypeError, which the client wraps.
+    const { code } = ((err instanceof NetworkError ? err.cause : err) ?? {}) as { code?: unknown };
+    return code === "ECONNRESET" || code === "ConnectionClosed" || code === "EPIPE";
+}
+
+/** Whether the server may have done what we asked, although no answer came: a dropped connection, or a time limit. */
+export function mayHaveArrived(err: unknown): boolean {
+    return connectionDropped(err) || (err instanceof NetworkError && err.cause === undefined);
 }
 
 /** A non-2xx response that carried a structured error payload. */
@@ -51,11 +63,19 @@ export class ApiError extends Error {
      */
     readonly code?: string;
 
-    constructor(message: string, status: number, code?: string) {
+    /**
+     * This is the answer to a repeat, after a try whose own answer was lost or
+     * a server error. That first try may have done the work already, so
+     * "nothing to change" can mean "done".
+     */
+    readonly repeated: boolean;
+
+    constructor(message: string, status: number, code?: string, repeated = false) {
         super(message);
         this.name = "ApiError";
         this.status = status;
         this.code = code;
+        this.repeated = repeated;
     }
 }
 
@@ -86,7 +106,7 @@ export class MaintenanceError extends Error {
 export function httpErrorMessage(status: number): string {
     switch (status) {
         case 400: return "Bad request - the server rejected the input (400).";
-        case 401: return "Authentication failed. Run 'dosya auth login' to re-authenticate.";
+        case 401: return "Authentication failed: the API key was not accepted (401). Log in again, or check the key you passed.";
         case 402: return "This action requires a paid plan (402).";
         case 403: return "Permission denied. You don't have access to this resource (403).";
         case 404: return "Not found (404).";

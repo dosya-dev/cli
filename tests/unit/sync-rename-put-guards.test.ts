@@ -408,7 +408,7 @@ describe("a small pair whose files are all gone from one side", () => {
 
         const r = await runCycle(client, pair, false);
         expect(r.heldBack.count).toBe(3);
-        expect(describeHeldBack(r.heldBack)).toContain("every tracked file is gone from one side");
+        expect(describeHeldBack(r.heldBack, "0123456789ab")).toContain("every tracked file is gone from one side");
         expect(fake.deleted).toEqual([]);
         expect(Object.keys(loadState(pair.id).files)).toHaveLength(3);
     });

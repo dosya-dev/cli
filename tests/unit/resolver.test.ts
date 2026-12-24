@@ -44,8 +44,8 @@ describe("buildFolderIndex", () => {
             { id: "fld_a", name: "docs", parent_id: null },
             { id: "fld_b", name: "2026", parent_id: "fld_a" },
         ]);
-        expect(idx.pathToId.get("docs")).toBe("fld_a");
-        expect(idx.pathToId.get("docs/2026")).toBe("fld_b");
+        expect(idx.pathToIds.get("docs")).toEqual(["fld_a"]);
+        expect(idx.pathToIds.get("docs/2026")).toEqual(["fld_b"]);
         expect(idx.idToPath.get("fld_b")).toBe("docs/2026");
     });
 

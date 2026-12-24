@@ -252,7 +252,7 @@ describe("issues 3 and 4: held-back deletions stay pending", () => {
         const r1 = await runCycle(client, pair, false);
         expect(r1.heldBack.count).toBe(15);
         expect(r1.heldBack.reason).toBe("mass-delete");
-        expect(describeHeldBack(r1.heldBack)).toContain("--allow-deletes");
+        expect(describeHeldBack(r1.heldBack, "0123456789ab")).toContain("--allow-deletes");
         expect(Object.keys(loadState(pair.id).files)).toHaveLength(20);
 
         const r2 = await runCycle(client, pair, true);

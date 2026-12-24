@@ -1,5 +1,5 @@
 import { basename } from "path";
-import type { DosyaClient } from "./client";
+import { AuthError, MaintenanceError, type DosyaClient } from "./client";
 import type { FileProgress, ProgressFactory } from "./progress";
 import { debug } from "./output";
 import { fileIdentity, FileChangedDuringUploadError, type FileIdentity } from "./multipart";
@@ -11,12 +11,14 @@ import { sourceFile } from "./pinned-source";
  *
  * ── Why this exists ──
  *
- * The single-file door costs two requests - `POST /api/upload/init` then `PUT
- * /api/upload/:id` - and those two requests cost roughly fourteen sequential
- * D1 statements between them. D1's primary is one SQLite database in one
- * region, every statement on a write request is pinned to it, and the API
- * Worker runs at the caller's edge, so each of those statements is a full
- * intercontinental round trip for anybody not sitting next to the primary.
+ * When this was built, the single-file door cost two requests - `POST
+ * /api/upload/init` then `PUT /api/upload/:id` - and those two requests cost
+ * roughly fourteen sequential D1 statements between them. A small file needs
+ * one request there by now (one-request.ts), but still statements of its own.
+ * D1's primary is one SQLite database in one region, every statement on a
+ * write request is pinned to it, and the API Worker runs at the caller's edge,
+ * so each of those statements is a full intercontinental round trip for
+ * anybody not sitting next to the primary.
  *
  * Measured against production from a French VPS on 2026-09-03, mid-run, with
  * `wrangler tail`: `init` averaged 1346 ms of wall time for 6.1 ms of CPU,
@@ -149,6 +151,20 @@ type SentState =
     /** Changed (or unreadable) while it was read; left out of the manifest. */
     | { changed: string };
 
+/**
+ * The whole request was sent and nothing says what became of it: the
+ * connection broke, the wait ran out, or a 5xx came back. The server may have
+ * stored all of the batch, a part of it, or nothing.
+ *
+ * A 4xx is not one of these: the route refuses before it writes anything.
+ */
+export class BatchOutcomeUnknownError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "BatchOutcomeUnknownError";
+    }
+}
+
 /** Every file in the batch changed while it was read, so nothing may be committed. */
 class NothingToCommit extends Error {}
 
@@ -172,6 +188,7 @@ function encodeMultipart(
     parts: FilePart[],
     manifestFor: (sent: Map<string, SentState>) => unknown | null,
     sent: Map<string, SentState>,
+    onManifest: () => void = () => {},
 ): ReadableStream<Uint8Array> {
     const enc = new TextEncoder();
     let i = 0;
@@ -184,6 +201,7 @@ function encodeMultipart(
                     controller.error(new NothingToCommit("every file changed while it was being read"));
                     return;
                 }
+                onManifest();
                 controller.enqueue(enc.encode(
                     `--${boundary}${CRLF}`
                     + `Content-Disposition: form-data; name="manifest"${CRLF}`
@@ -304,11 +322,15 @@ export async function uploadBatch(
     const changedOutcome = (f: BatchFile, what: string): BatchOutcome =>
         ({ file: f, ok: false, error: new FileChangedDuringUploadError(f.path, what).message });
 
+    // The manifest goes last and nothing can be stored before it arrives, so a
+    // request that failed earlier has certainly stored nothing.
+    let manifestLeft = false;
+
     let res;
     try {
         res = await client.request<BatchResponse>("/api/upload/batch", {
             method: "POST",
-            rawBody: encodeMultipart(boundary, parts, manifestFor, sent),
+            rawBody: encodeMultipart(boundary, parts, manifestFor, sent, () => { manifestLeft = true; }),
             headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
             timeout: timeoutMs,
         });
@@ -322,13 +344,18 @@ export async function uploadBatch(
         if (parts.length > 0 && parts.every(p => { const s = sent.get(p.field); return s && "changed" in s; })) {
             return parts.map(p => changedOutcome(p.file, (sent.get(p.field) as { changed: string }).changed));
         }
+        if (manifestLeft && !(err instanceof AuthError) && !(err instanceof MaintenanceError)) {
+            throw new BatchOutcomeUnknownError((err as Error).message);
+        }
         throw err;
     }
 
     if (!res.ok) {
         for (const t of tickets.values()) t.clear();
         const body = res.data as unknown as { error?: string };
-        throw new Error(body?.error ?? `Batch upload failed: ${res.status}`);
+        const message = body?.error ?? `Batch upload failed: ${res.status}`;
+        if (manifestLeft && res.status >= 500) throw new BatchOutcomeUnknownError(message);
+        throw new Error(message);
     }
 
     const byField = new Map((res.data.results ?? []).map(r => [r.field, r]));
