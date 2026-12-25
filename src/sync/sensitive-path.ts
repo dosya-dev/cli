@@ -217,6 +217,17 @@ const SENSITIVE_DIRS = new Set([
     ".terraform",
     // The certificates that browsers on Linux trust.
     ".pki",
+    // Chat, mail, news and download programs that run commands or scripts from
+    // their home folder: irssi's and WeeChat's autoloaded scripts, mutt's and
+    // newsboat's config, maildrop's filters, lftp's rc, aria2's hooks.
+    ".irssi",
+    ".weechat",
+    ".mutt",
+    ".neomutt",
+    ".newsboat",
+    ".mailfilters",
+    ".lftp",
+    ".aria2",
 ]);
 
 /** A file with one of these names is sensitive wherever it lands. */
@@ -495,6 +506,11 @@ const SENSITIVE_FILES = new Set([
     ".vault",
     ".vault-token",
     ".dockercfg",
+    // The single-file spelling of the same kind of program.
+    ".rtorrent.rc",
+    ".lftprc",
+    ".mailfilter",
+    ".neomuttrc",
 ]);
 
 /** File-name shapes that are sensitive wherever they land. */
@@ -560,6 +576,9 @@ const SENSITIVE_RUNS: ReadonlyArray<readonly string[]> = [
     // people sync a vault for.
     [".obsidian", "plugins"],
     [".logseq", "plugins"],
+    // Minecraft's loaders run every mod they find here. The worlds, resource
+    // packs and screenshots beside them are what people sync the folder for.
+    [".minecraft", "mods"],
 ];
 
 /**

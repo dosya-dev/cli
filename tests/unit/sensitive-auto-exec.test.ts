@@ -110,3 +110,26 @@ describe("2026-12-16 build-launcher and editor names", () => {
         }
     });
 });
+
+describe("chat, mail, download and game programs that run what they find", () => {
+    const refused = [
+        ".irssi/scripts/autorun/x.pl", ".weechat/python/autoload/x.py", ".mutt/muttrc", ".neomutt/neomuttrc", ".neomuttrc",
+        ".newsboat/config", ".mailfilters/list", ".mailfilter", ".lftp/rc", ".lftprc", ".aria2/aria2.conf", ".rtorrent.rc",
+        ".minecraft/mods/x.jar",
+    ];
+    it("refuses them, in any case and through Windows aliases", () => {
+        for (const p of refused) {
+            expect(sensitiveDownloadPathReason(p), p).not.toBeNull();
+            expect(sensitiveDownloadPathReason(p.toUpperCase()), p.toUpperCase()).not.toBeNull();
+            expect(sensitiveDownloadPathReason(`${p}.`), `${p}.`).not.toBeNull();
+        }
+    });
+    it("leaves worlds, lookalikes and notes about them alone", () => {
+        for (const p of [
+            ".minecraft/saves/World/level.dat", ".minecraft/resourcepacks/x.zip", "minecraft/screenshots/a.png", "minecraft/mods/x.jar",
+            "irssi/notes.txt", "lftp.md", "aria2/readme.md", "rtorrent.rc.txt", "mutt/readme.md",
+        ]) {
+            expect(sensitiveDownloadPathReason(p), p).toBeNull();
+        }
+    });
+});
