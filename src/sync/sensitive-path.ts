@@ -228,6 +228,24 @@ const SENSITIVE_DIRS = new Set([
     ".mailfilters",
     ".lftp",
     ".aria2",
+    // Wallets, and the folders that version managers and package tools put on
+    // the PATH or load code from.
+    ".bitcoin",
+    ".litecoin",
+    ".dogecoin",
+    ".dashcore",
+    ".luarocks",
+    ".cpan",
+    ".cpanm",
+    ".pub-cache",
+    ".positron",
+    ".goenv",
+    ".jenv",
+    ".plenv",
+    ".perlbrew",
+    ".phpenv",
+    ".phpbrew",
+    ".proto",
 ]);
 
 /** A file with one of these names is sensitive wherever it lands. */

@@ -133,3 +133,23 @@ describe("chat, mail, download and game programs that run what they find", () =>
         }
     });
 });
+
+describe("wallets, version managers and package tools", () => {
+    const refused = [
+        ".bitcoin/wallet.dat", ".litecoin/litecoin.conf", ".dogecoin/dogecoin.conf", ".dashcore/dash.conf", ".luarocks/config-5.4.lua",
+        ".cpan/CPAN/MyConfig.pm", ".cpanm/work/x", ".pub-cache/bin/x", ".positron/extensions/x/main.js", ".goenv/shims/go",
+        ".jenv/shims/java", ".plenv/shims/perl", ".perlbrew/bin/perlbrew", ".phpenv/shims/php", ".phpbrew/bashrc", ".proto/shims/node",
+    ];
+    it("refuses them, in any case and through Windows aliases", () => {
+        for (const p of refused) {
+            expect(sensitiveDownloadPathReason(p), p).not.toBeNull();
+            expect(sensitiveDownloadPathReason(p.toUpperCase()), p.toUpperCase()).not.toBeNull();
+            expect(sensitiveDownloadPathReason(p.replace("/", "./")), p).not.toBeNull();
+        }
+    });
+    it("leaves folders and files that only look like them alone", () => {
+        for (const p of ["bitcoin/whitepaper.pdf", "proto/user.proto", "api.proto", "positron/notes.txt", "luarocks/readme.md", "cpan.txt"]) {
+            expect(sensitiveDownloadPathReason(p), p).toBeNull();
+        }
+    });
+});
