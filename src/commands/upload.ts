@@ -1,5 +1,5 @@
 import { basename, join, relative, resolve, sep } from "path";
-import { existsSync, readdirSync, statSync } from "fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, statSync } from "fs";
 import { createClient, DosyaClient, isUploadSlotLimit, ApiError, AuthError, MaintenanceError } from "../client";
 import {
     planBatches, uploadBatch, BatchOutcomeUnknownError, BATCH_FILE_MAX,
@@ -18,6 +18,8 @@ import { sendInOneRequest, ONE_REQUEST_MAX_BYTES } from "../one-request";
 import { hashBetweenIdentityChecks, readWhole, changeSince, FileChangedAfterSendError, HASH_MISMATCH, hashMismatchError } from "../upload-guard";
 import { printJson, fatal, fatalError, log, debug, targetFailureOutcome, exitCodeFor, printFailure, EXIT } from "../output";
 import { SyncRemote, buildRemotePaths, isSha256 } from "../sync/remote";
+import { resolveRealWithinRoot } from "../sync/safe-path";
+import { pinSource, sourceFile } from "../pinned-source";
 import type { RemoteFile } from "../sync/types";
 import { compareFile, indexRemote, pathKey } from "../compare";
 import { sha256File } from "../hash";
@@ -194,9 +196,11 @@ async function putWholeFile(
         // versions.
         const { before, sha256 } = await hashBetweenIdentityChecks(filePath, size);
 
-        // A fresh stream and a fresh bar on every attempt
+        // A fresh stream and a fresh bar on every attempt. Through the pin
+        // (../pinned-source.ts): the bytes must come from the file this
+        // command found, not from whatever the path points at by now.
         const bar = makeBar ? makeBar() : null;
-        const stream = Bun.file(filePath).stream();
+        const stream = sourceFile(filePath).stream();
         const body: ReadableStream = bar ? stream.pipeThrough(bar.createTransform()) : stream;
 
         let stored: UploadedFile;
@@ -388,6 +392,57 @@ function isOwnFolder(path: string, own: string | null): boolean {
     return basename(path) === ".dosya" && existsSync(join(path, "config.json"));
 }
 
+/**
+ * Bind every walked upload source to the file the walk found, not to its path
+ * (the sync engine's rule, ../pinned-source.ts, now on this door too): between
+ * the walk and the last batch there are network waits, and a folder swapped
+ * for a symbolic link in that window otherwise uploads a file from OUTSIDE
+ * the chosen tree as this user (bounty report 2026-12-27). Every read of a
+ * pinned path goes through the descriptor that was checked. A source that
+ * cannot be pinned is returned with its reason, for the caller to leave out.
+ */
+export function pinUploadPaths(root: string, files: readonly string[]): { path: string; why: string }[] {
+    const refused: { path: string; why: string }[] = [];
+    for (const full of files) {
+        try {
+            const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+            let opened;
+            try { opened = fstatSync(fd, { bigint: true }); } finally { closeSync(fd); }
+            if (!opened.isFile()) { refused.push({ path: full, why: "it is not a regular file" }); continue; }
+            const real = resolveRealWithinRoot(root, relative(resolve(root), resolve(full)));
+            if (!real) { refused.push({ path: full, why: "a folder in its path is a symbolic link or leads outside the uploaded folder" }); continue; }
+            const walked = lstatSync(real, { bigint: true });
+            if (!walked.isFile() || walked.dev !== opened.dev || walked.ino !== opened.ino) { refused.push({ path: full, why: "it changed while it was being checked" }); continue; }
+            pinSource(full, { dev: opened.dev, ino: opened.ino });
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            refused.push({ path: full, why: code === "ELOOP" ? "it is a symbolic link" : (err as Error).message });
+        }
+    }
+    return refused;
+}
+
+/**
+ * The single-file form of the same rule. An argument that IS a symbolic link
+ * stays the user's own pointer and reads as before; a regular file is pinned
+ * so the bytes sent are the bytes that were checked.
+ */
+export function pinExplicitPath(path: string): string | null {
+    try {
+        if (lstatSync(path).isSymbolicLink()) return null;
+        const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        let opened;
+        try { opened = fstatSync(fd, { bigint: true }); } finally { closeSync(fd); }
+        if (!opened.isFile()) return "it is not a regular file";
+        const again = lstatSync(path, { bigint: true });
+        if (!again.isFile() || again.dev !== opened.dev || again.ino !== opened.ino) return "it changed while it was being checked";
+        pinSource(path, { dev: opened.dev, ino: opened.ino });
+        return null;
+    } catch (err) {
+        return (err as Error).message;
+    }
+}
+
 export function walkDir(dir: string, out: WalkResult = { files: [], skipped: [], unreadable: [], own: [] }, own = ownFolderBelow(dir)): WalkResult {
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
@@ -548,6 +603,8 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     }
 
     if (stat.isFile()) {
+        const pinWhy = pinExplicitPath(filePath);
+        if (pinWhy) fatal(`Cannot upload ${filePath}: ${pinWhy}`);
         // One file, one rule check. Cheap here and it saves the multipart
         // handshake on a file the workspace was never going to accept.
         const single = screenPaths([filePath], await fetchUploadLimits(client, workspaceId));
@@ -619,6 +676,22 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             : "Directory is empty.");
     }
 
+    // Before the first network call: from here on there are waits for a
+    // local peer to race against.
+    const pinRefused = pinUploadPaths(filePath, allFiles);
+    if (pinRefused.length > 0) {
+        const out = new Set(pinRefused.map(r => r.path));
+        const kept = allFiles.filter(f => !out.has(f));
+        allFiles.length = 0;
+        allFiles.push(...kept);
+        if (isJson) {
+            printJson({ ok: false, error: "files_changed", changed: pinRefused.map(r => ({ path: r.path, reason: r.why })) });
+            process.exit(EXIT.ERROR);
+        }
+        printLeftOut(pinRefused.map(r => `Left out ${r.path}: ${r.why}`));
+        if (allFiles.length === 0) fatal("Nothing was uploaded: every file changed while it was being checked.");
+    }
+
     // Screen against the workspace's rules before creating a single folder.
     // `dosya upload -r` on a large tree used to create the whole folder
     // structure and then refuse file after file, one round trip each; on a
@@ -650,7 +723,7 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
     allFiles.push(...screened.accepted);
 
     /** True when files that should be on dosya never got as far as an upload. */
-    const incomplete = screened.rejected.length > 0 || unreadable.length > 0;
+    const incomplete = screened.rejected.length > 0 || unreadable.length > 0 || pinRefused.length > 0;
     /** What did not come along, as the end of the summary line. */
     function leftOut(): string {
         const counts: [number, string][] = [
@@ -658,6 +731,7 @@ export async function upload(args: string[], flags: Record<string, string>): Pro
             [unreadable.length, "folder(s) could not be read"],
             [folderFailures, "folder(s) could not be created"],
             [skipped.length, "link(s) or special file(s) left out"],
+            [pinRefused.length, "file(s) changed while they were being checked"],
             [own.length, "folder(s) with dosya's own settings left out"],
         ];
         return counts.filter(([n]) => n > 0).map(([n, what]) => `, ${n} ${what}`).join("");

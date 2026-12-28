@@ -13,7 +13,7 @@ import { DownloadLinks } from "../sync/download-links";
 import { lockedPaths } from "../sync/locked-folders";
 import { SyncRemote, buildRemotePaths } from "../sync/remote";
 import { resolveRealWithinRoot, unsafeLocalPathReason, openExclusiveTemp } from "../sync/safe-path";
-import { pinDestination, checkPinnedDestination, downloadIntoPinned, renameWithinPinned } from "../sync/pinned-dest";
+import { pinDestination, checkPinnedDestination, downloadIntoPinned, renameWithinPinned, pinOutputDir, assertOutputDirPinned, DestinationChangedError } from "../sync/pinned-dest";
 import { sensitiveSyncPathReason } from "../sync/sensitive-sync";
 import { printJson, fatal, fatalError, log, debug, targetFailureOutcome, EXIT } from "../output";
 import { sha256File } from "../hash";
@@ -209,6 +209,9 @@ function loadState(outputPath: string): DownloadState | null {
 export function saveState(outputPath: string, state: DownloadState): void {
     let tmp: string | null = null;
     try {
+        // A pinned output folder (single-file door) is rechecked before the
+        // sidecar's temp is created; see ../sync/pinned-dest.ts.
+        assertOutputDirPinned(outputPath);
         const created = openExclusiveTemp(sidecarPath(outputPath));
         tmp = created.path;
         try {
@@ -454,7 +457,11 @@ async function downloadSingle(
     const reader = res.body.getReader();
     // Download to a temp path so an aborted transfer never clobbers a good file.
     // Opened exclusively: a file or symlink already sitting at the temp name is
-    // never truncated or written through.
+    // never truncated or written through. The pinned folder (if this door
+    // pinned one) is rechecked first: the containment and sensitive-name
+    // checks ran before the network waits above, and a folder swapped for a
+    // symbolic link during them must fail here, not be written through.
+    assertOutputDirPinned(outputPath);
     const { fd, path: tmpPath } = openExclusiveTemp(outputPath);
     let offset = 0;
 
@@ -473,6 +480,7 @@ async function downloadSingle(
             if (bar) bar.update(value.byteLength);
         }
         closeSync(fd);
+        assertOutputDirPinned(outputPath);
         renameSync(tmpPath, outputPath);
         return { etag: normalizeEtag(res.headers.get("etag")), size: trueSize(recordedSize, res) };
     } catch (err) {
@@ -935,6 +943,19 @@ async function downloadZip(
         fatal(`${outputPath} already exists. Use --force to overwrite.`, EXIT.USAGE);
     }
 
+    // Pin the output's folder before the resolver and zip-build waits: the
+    // checks above judged it as it stands NOW, and a folder swapped for a
+    // symbolic link during those waits must fail the write, not move it
+    // (../sync/pinned-dest.ts).
+    if (flags.output !== "-") {
+        try {
+            pinOutputDir(outputPath);
+        } catch (err) {
+            if (!(err instanceof DestinationChangedError)) throw err;
+            fatal(`Cannot write ${outputPath}: the folder it is in does not exist or cannot be resolved.`, EXIT.USAGE);
+        }
+    }
+
     const resolved = await new Resolver(client).resolveMany(args, { workspace: flags.workspace, defaultWorkspace });
     const nonFile = resolved.find(r => r.type !== "file");
     if (nonFile) fatal(`--zip takes files only; "${nonFile.name}" is a folder.`, EXIT.USAGE);
@@ -984,7 +1005,8 @@ async function downloadZip(
     }
 
     // Write to a temp path so an aborted transfer never clobbers a good file.
-    // Exclusive, as in downloadSingle.
+    // Exclusive, as in downloadSingle; the pinned folder is rechecked first.
+    assertOutputDirPinned(outputPath);
     const { fd, path: tmp } = openExclusiveTemp(outputPath);
     const release = onInterrupt(() => {
         try { closeSync(fd); } catch {}
@@ -1003,6 +1025,7 @@ async function downloadZip(
         }
         end.assertWhole();
         closeSync(fd);
+        assertOutputDirPinned(outputPath);
         renameSync(tmp, outputPath);
         end.assertHolds(fileIds.length);
         if (flags.json !== undefined) {
@@ -1301,6 +1324,19 @@ export async function download(args: string[], flags: Record<string, string>): P
         // before any sink opens the path.
         refuseSymlinkOutput(outputPath);
 
+        // Pin the output's folder before the presigned-URL and content waits:
+        // the containment, sensitive-name and symlink checks above judged it
+        // as it stands NOW, and a folder swapped for a symbolic link during a
+        // wait must fail every later write (../sync/pinned-dest.ts). The part
+        // file, the resume sidecar and both renames share this folder, so the
+        // sinks recheck it through assertOutputDirPinned.
+        try {
+            pinOutputDir(outputPath);
+        } catch (err) {
+            if (!(err instanceof DestinationChangedError)) throw err;
+            fatal(`Cannot write ${outputPath}: the folder it is in does not exist or cannot be resolved.`, EXIT.USAGE);
+        }
+
         // Everything is written to the part file; the destination is only
         // replaced once the download is complete and verified.
         const partPath = partPathFor(outputPath);
@@ -1423,6 +1459,7 @@ export async function download(args: string[], flags: Record<string, string>): P
         // other local accounts while a small one (openExclusiveTemp) was not.
         // A resume never follows a link planted at the part name after the
         // isPlainFile check above.
+        assertOutputDirPinned(outputPath);
         const fd = resuming
             ? openSync(partPath, fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0))
             : openSync(partPath, "wx", 0o600);
@@ -1541,7 +1578,9 @@ export async function finishDownload(
         debug("Content verification disabled via --no-verify");
     }
 
-    // Only now is the download provably complete: put it in place.
+    // Only now is the download provably complete: put it in place. The
+    // pinned folder (when this door pinned one) is rechecked first.
+    assertOutputDirPinned(outputPath);
     renameSync(partPath, outputPath);
     removeState(outputPath);
 

@@ -64,6 +64,20 @@ const SENSITIVE_DIRS = new Set([
     ".config",
     ".local",
     "appdata",
+    // Flatpak and Snap keep a per-app home under these: ~/.var/app/<id>/config
+    // and /data mirror .config and .local (a planted VS Code settings.json or
+    // extension runs on the next open), and ~/snap/<app>/current|common do the
+    // same for Snap apps. The inner folders are plain "config"/"data", so the
+    // dotted entries above never match them; the outer home is the segment
+    // that marks them (bounty report 2026-12-27).
+    ".var",
+    "snap",
+    // Per-project environments that activate by themselves: Flox runs its
+    // manifest's on-activate hook on cd, Semaphore and Packer load every file
+    // in their folder on the next push or run (bounty report 2026-12-28).
+    ".flox",
+    ".semaphore",
+    ".packer.d",
     // Editor, IDE and coding-agent project settings: tasks, run
     // configurations, hooks and tool servers that start when the folder is
     // opened.
@@ -411,6 +425,23 @@ const SENSITIVE_FILES = new Set([
     "conftest.py",
     "phpunit.xml",
     "phpunit.xml.dist",
+    // Per-project tool and CI/deploy configuration that runs without a prompt:
+    // devbox and devenv run their init/enterShell hooks on entering the
+    // environment, the CI files run on the next push, the deploy files on the
+    // next deploy, .replit when the folder opens in Replit, and MSBuild
+    // imports Directory.Build.props/.targets into every build in the tree
+    // (bounty report 2026-12-28).
+    "devbox.json",
+    "devenv.nix",
+    "devenv.yaml",
+    "buildspec.yml",
+    "cloudbuild.yaml",
+    "netlify.toml",
+    "vercel.json",
+    "fly.toml",
+    ".replit",
+    "directory.build.props",
+    "directory.build.targets",
     "mise.toml",
     ".mise.toml",
     "mise.local.toml",
@@ -557,6 +588,9 @@ const SENSITIVE_FILE_PATTERNS: ReadonlyArray<RegExp> = [
  */
 const SENSITIVE_RUNS: ReadonlyArray<readonly string[]> = [
     [".config", "autostart"],
+    // KDE's legacy per-user autostart folders, run at desktop login.
+    [".kde", "autostart"],
+    [".kde", "share", "autostart"],
     ["start menu", "programs", "startup"],
     ["powershell", "modules"],
     // CI workflows and the local actions they call, run on the next push.
@@ -606,6 +640,14 @@ const SENSITIVE_RUNS: ReadonlyArray<readonly string[]> = [
 const SENSITIVE_FILE_RUNS: ReadonlyArray<readonly string[]> = [
     // The lists that switch those plugins on.
     [".obsidian", "community-plugins.json"],
+    // The Gradle wrapper: `./gradlew` and every IDE sync execute the jar and
+    // download-and-run whatever distributionUrl in the properties file names.
+    // The folder has no dot, so no entry above covers it (bounty report
+    // 2026-12-28). .idx/dev.nix builds the Project IDX environment the next
+    // time the folder opens there.
+    ["gradle", "wrapper", "gradle-wrapper.properties"],
+    ["gradle", "wrapper", "gradle-wrapper.jar"],
+    [".idx", "dev.nix"],
     [".logseq", "config", "plugins.edn"],
     // Logseq runs this file of a graph. It asks first, but after a yes every
     // new version runs unasked for a week.
@@ -625,6 +667,18 @@ const SENSITIVE_FILE_RUNS: ReadonlyArray<readonly string[]> = [
 const ALL_RUNS = [...SENSITIVE_RUNS, ...SENSITIVE_FILE_RUNS];
 const LONGEST_RUN = Math.max(...ALL_RUNS.map(run => run.length));
 const RUN_STARTS = new Set(ALL_RUNS.map(run => run[0]));
+
+/**
+ * The startup file a compiled zsh word-code name stands in for, or null:
+ * ".zshrc.zwc" runs as ".zshrc". Only names the lists refuse count, so an
+ * ordinary "data.zwc" stays ordinary.
+ */
+function compiledZshSource(seg: string): string | null {
+    if (!seg.endsWith(".zwc")) return null;
+    const source = seg.slice(0, -4);
+    return source && (SENSITIVE_DIRS.has(source) || SENSITIVE_FILES.has(source)
+        || SENSITIVE_FILE_PATTERNS.some(re => re.test(source))) ? source : null;
+}
 
 const MACOS_LIBRARY = /^\/(System\/Volumes\/Data\/)?Users\/[^/]+\/Library$/;
 
@@ -771,6 +825,12 @@ export function sensitiveDownloadPathReason(relPath: string, opts: { directory?:
     if (SENSITIVE_FILES.has(last) || SENSITIVE_FILE_PATTERNS.some(re => re.test(last))) {
         return `${last} runs or configures code when it is read`;
     }
+    // zsh compiles each startup file to "<name>.zwc" and RUNS the compiled
+    // form in place of the text file when it is newer or the text file is
+    // missing, so .zshrc.zwc is .zshrc with the guard's name check peeled off
+    // (bounty report 2026-12-28). Judged as its source name.
+    const zwcSource = compiledZshSource(last);
+    if (zwcSource) return `${last} is a compiled form of ${zwcSource}, which runs when a shell starts`;
     return runReason(segs, opts.directory === true);
 }
 
@@ -816,7 +876,7 @@ function placeStart(segs: readonly string[]): number {
     const names = segs.map(runName);
     const has = (run: readonly string[], start: number): boolean => run.every((name, j) => names[start + j] === name);
     return segs.findIndex((seg, i) => SENSITIVE_DIRS.has(seg)
-        || (i === last && (isShortNameAlias(seg) || SENSITIVE_FILES.has(seg) || SENSITIVE_FILE_PATTERNS.some(re => re.test(seg))))
+        || (i === last && (isShortNameAlias(seg) || SENSITIVE_FILES.has(seg) || SENSITIVE_FILE_PATTERNS.some(re => re.test(seg)) || compiledZshSource(seg) !== null))
         || SENSITIVE_RUNS.some(run => i + run.length <= last && has(run, i))
         || SENSITIVE_FILE_RUNS.some(run => i + run.length === segs.length && has(run, i)));
 }

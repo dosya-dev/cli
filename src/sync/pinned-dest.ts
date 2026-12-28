@@ -163,3 +163,36 @@ export function renameWithinPinned(pin: PinnedDestination, from: string, to: str
     if (!st.isFile()) throw new DestinationChangedError(to, "the downloaded file is not a regular file");
     renameSync(from, to);
 }
+
+/**
+ * Output folders pinned by PATH, for the two download doors that write their
+ * output, temp, part and sidecar names as path strings instead of threading a
+ * PinnedDestination along (a single file's download and `--zip`; the
+ * recursive door threads its pin). The single-file and zip checks - server
+ * name containment, the sensitive-name refusal, the overwrite prompt - all
+ * judged the folder as it stood BEFORE the presigned-URL and content waits,
+ * and nothing re-checked it at the sinks, so a folder swapped for a symbolic
+ * link during the fetch took the temp file and both renames with it (bounty
+ * report 2026-12-27).
+ *
+ * `pinOutputDir(outputPath)` records a pin for the folder the output lies in;
+ * `assertOutputDirPinned(path)` rechecks the pin of `path`'s folder at every
+ * sink and is a no-op for a folder nothing pinned, so the recursive door and
+ * the sync engine read as before.
+ */
+const dirPins = new Map<string, PinnedDestination>();
+
+export function pinOutputDir(outputPath: string): void {
+    const full = resolve(outputPath);
+    dirPins.set(dirname(full), pinDestination(dirname(full), full));
+}
+
+export function unpinOutputDir(outputPath: string): void {
+    dirPins.delete(dirname(resolve(outputPath)));
+}
+
+/** Throws DestinationChangedError when `path` lies in a pinned folder that moved. */
+export function assertOutputDirPinned(path: string): void {
+    const pin = dirPins.get(dirname(resolve(path)));
+    if (pin) checkPinnedDestination(pin);
+}
