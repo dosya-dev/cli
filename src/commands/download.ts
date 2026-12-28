@@ -1,4 +1,4 @@
-import { join } from "path";
+import { join, resolve } from "path";
 import { nameWithEnding } from "../file-name";
 import { existsSync, statSync, lstatSync, constants as fsConstants, mkdirSync, openSync, writeSync, closeSync, ftruncateSync, readFileSync, unlinkSync, renameSync } from "fs";
 import { StallTimer, stallTimeoutMs } from "../stall";
@@ -904,7 +904,7 @@ export function openParallelOutput(outputPath: string, resuming: boolean): numbe
     }
 }
 
-/** Ask before clobbering an existing file, unless --force or resuming. */
+/** Ask before clobbering an existing file, unless --force. */
 async function confirmOverwrite(outputPath: string, force: boolean, isJson: boolean): Promise<void> {
     if (force || !existsSync(outputPath)) return;
 
@@ -1026,6 +1026,13 @@ async function downloadZip(
         end.assertWhole();
         closeSync(fd);
         assertOutputDirPinned(outputPath);
+        // The exists check at the top ran before the server built the zip; a
+        // file that appeared at the name since was never consented to either
+        // (bounty report 2026-12-28).
+        if (flags.force === undefined && existsSync(outputPath)) {
+            try { unlinkSync(tmp); } catch {}
+            fatal(`${outputPath} was created while the download ran. The download was discarded; use --force to overwrite.`, EXIT.USAGE);
+        }
         renameSync(tmp, outputPath);
         end.assertHolds(fileIds.length);
         if (flags.json !== undefined) {
@@ -1344,6 +1351,11 @@ export async function download(args: string[], flags: Record<string, string>): P
         // Check for existing download state (resume)
         let state = loadState(outputPath);
         let resuming = false;
+        // The sidecar must be this download's own: one whose outputPath names
+        // another file is a stray (or a plant) and is never resumed from.
+        if (state && typeof state.outputPath === "string" && resolve(state.outputPath) !== resolve(outputPath)) {
+            state = null;
+        }
         if (state && state.fileId === fileId && state.totalSize === totalSize && isPlainFile(partPath)) {
             const completedBytes = state.segments.reduce((sum, s) => sum + s.bytesWritten, 0);
             if (completedBytes > 0 && completedBytes < totalSize) {
@@ -1356,8 +1368,15 @@ export async function download(args: string[], flags: Record<string, string>): P
             state = null;
         }
 
+        // Consent covers replacing the FINAL file and a resume never waives
+        // it: a planted sidecar and part file used to skip the prompt
+        // entirely and hand the name to the rename (bounty report 2026-12-28).
+        await confirmOverwrite(outputPath, isForce, isJson);
+        // Whether the output may be REPLACED at the commit rename: --force, or
+        // it already existed when consent was given just above. A file that
+        // only appears during the fetch was never consented to.
+        const mayReplace = isForce || existsSync(outputPath);
         if (!resuming) {
-            await confirmOverwrite(outputPath, isForce, isJson);
             // A stale sidecar from an unrelated attempt would confuse the next run
             removeState(outputPath);
         }
@@ -1376,7 +1395,7 @@ export async function download(args: string[], flags: Record<string, string>): P
         const makeBar = () => (isJson ? null : new ProgressBar(meta.name, totalSize));
 
         const finishSingle = ({ etag, size }: Arrived) =>
-            finishDownload(partPath, outputPath, { ...meta, size_bytes: size }, isJson, 1, etag, verify, meta.content_hash);
+            finishDownload(partPath, outputPath, { ...meta, size_bytes: size }, isJson, 1, etag, verify, meta.content_hash, mayReplace);
 
         const useParallel = totalSize >= MIN_SEGMENT_SIZE * 2 && numConnections > 1;
 
@@ -1524,7 +1543,7 @@ export async function download(args: string[], flags: Record<string, string>): P
 
         // When the probe gave no ETag but the ranges did (and all agreed), that
         // is the ETag to verify against.
-        await finishDownload(partPath, outputPath, { ...meta, size_bytes: size }, isJson, effectiveConns, etagGuard.expected, verify, meta.content_hash);
+        await finishDownload(partPath, outputPath, { ...meta, size_bytes: size }, isJson, effectiveConns, etagGuard.expected, verify, meta.content_hash, mayReplace);
     } catch (err) {
         fatalError(err);
     }
@@ -1539,6 +1558,7 @@ export async function finishDownload(
     etag: string | null,
     verify: boolean,
     contentHash?: string | null,
+    mayReplace = true,
 ): Promise<void> {
     const written = statSync(partPath).size;
     debug(`File verified: ${written} bytes written`);
@@ -1579,8 +1599,15 @@ export async function finishDownload(
     }
 
     // Only now is the download provably complete: put it in place. The
-    // pinned folder (when this door pinned one) is rechecked first.
+    // pinned folder (when this door pinned one) is rechecked first, and so is
+    // the no-clobber rule: a file that appeared at the name during the fetch
+    // was never consented to and stays (bounty report 2026-12-28).
     assertOutputDirPinned(outputPath);
+    if (!mayReplace && existsSync(outputPath)) {
+        try { unlinkSync(partPath); } catch {}
+        removeState(outputPath);
+        fatal(`${outputPath} was created while the download ran. The download was discarded; use --force to overwrite.`, EXIT.USAGE);
+    }
     renameSync(partPath, outputPath);
     removeState(outputPath);
 

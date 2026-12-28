@@ -933,3 +933,47 @@ export function movesWithItsFolder(absRoot: string, from: string, to: string, ho
     if (sensitiveRootReason(absRoot) || sensitiveStraddleReason(absRoot, to)) return false;
     return !isReadUnasked(plainFolder([absRoot.replace(/[\\/]+$/, ""), ...now.slice(0, start)].join("/")), segs[start], homes);
 }
+
+/**
+ * Git opens a folder as a repository even without a .git folder when the
+ * folder itself holds a HEAD file and an objects/ and a refs/ folder (a bare
+ * layout; safe.bareRepository accepts it anywhere by default). A config file
+ * beside them can name a core.fsmonitor command, which Git runs through the
+ * shell on the next git command inside the folder, and a prompt like
+ * Oh My Zsh's runs that on merely entering it. The three names are ordinary
+ * on their own, so none of them is refused alone: the caller judges the
+ * combination, against what one write adds and what is in place on disk
+ * already (bounty report 2026-12-28).
+ */
+export type BareRepoMarker = "HEAD" | "objects" | "refs";
+
+/**
+ * The bare-layout markers writing `relPath` would put in place, with the
+ * folder each one marks: "" is the root itself. HEAD counts as the written
+ * file, objects and refs as folders on the way to it, or as the path's own
+ * last name when a folder is being created (`directory: true`). Folded like
+ * the rest of the guard, so head/Objects/REFS count on the case-insensitive
+ * disks where Git itself accepts them.
+ */
+export function bareRepoMarkers(relPath: string, opts: { directory?: boolean } = {}): { folder: string; marker: BareRepoMarker }[] {
+    const names = namesOf(relPath);
+    const segs = names.map(normalizeSegment);
+    const last = segs.length - 1;
+    const out: { folder: string; marker: BareRepoMarker }[] = [];
+    for (let i = 0; i <= last; i++) {
+        const isFolder = i < last || opts.directory === true;
+        const marker: BareRepoMarker | null = !isFolder && segs[i] === "head" ? "HEAD"
+            : isFolder && segs[i] === "objects" ? "objects"
+            : isFolder && segs[i] === "refs" ? "refs"
+            : null;
+        if (marker) out.push({ folder: names.slice(0, i).join("/"), marker });
+    }
+    return out;
+}
+
+/** The one refusal line of the bare-layout rule; `folder` as bareRepoMarkers gives it. */
+export function bareRepoReason(folder: string): string {
+    const where = folder === "" ? "this folder" : `${folder}/`;
+    return `it would complete or sit inside a Git repository without a .git folder in ${where} `
+        + `(a bare layout: HEAD, objects/ and refs/), whose config can run a command when someone uses Git there`;
+}
